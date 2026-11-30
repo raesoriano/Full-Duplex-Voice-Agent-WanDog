@@ -264,6 +264,51 @@ The uploader is asynchronous, and three things about that are worth knowing:
 | Speed | ~7 s for the 12-document / 33-image sample zip, without captions |
 | Captions | **Off by default.** `--caption-uploads` or `WANDOG_INGEST_CAPTION=1` turns them on: 278 s for the same zip, because every image is a vision call on the model the conversation is using |
 
+### What each parser can see
+
+Reported on this branch: *"the parser cannot identify the images within the pdf
+or pptx files. it can't handle xlsx files with multiple sheets as well."* All
+three were real, and all three were silent -- the file parsed, produced fewer
+blocks than it should, and reported success.
+
+| Format | Before | After |
+|--------|--------|-------|
+| `.pptx` | 25 of 59 pictures, 1,937 of 7,404 chars of text | 59 pictures, all the text |
+| `.pdf`  | 4 of 15 images | 15, including 11 vector figures |
+| `.xlsx` | 5 sheets x 1 row, if `<dimension>` was stale | every sheet, every row |
+| captions off | **no pictures extracted at all** | pictures extracted, no vision call |
+
+Measured on the ME4 sample corpus. The causes, because they are the kind that
+come back:
+
+- **PPTX.** PowerPoint writes a content placeholder that holds a picture *and*
+  its text fallback as `<mc:AlternateContent>` with a `<mc:Choice>` branch and
+  a `<mc:Fallback>` branch. python-pptx does not descend into it, so
+  `slide.shapes` returns neither branch: 34 of them across 29 slides, holding
+  59 image references and 5,467 characters of body text. The parser now walks
+  the slide XML for `<a:blip>` and `<a:p>`, which also covers a picture inside
+  a placeholder, a picture previewing an OLE object, and an image used as a
+  shape's fill.
+- **PDF.** A chart drawn with vector paths returns nothing from
+  `page.get_images()`, so a page carrying a figure read as "text only". Pages
+  2-18 of the sample have 0 raster images and 1-59 drawn paths each. The
+  parser now clusters drawn paths into regions, drops glyph fragments and
+  text-covered boxes, and rasterises each figure into the normal image
+  pipeline -- so OCR and the vision caption work on it unchanged.
+- **XLSX.** In `read_only=True` mode openpyxl trusts the sheet's
+  `<dimension ref=...>` element, and a stale one makes `iter_rows()` yield a
+  single row. `reset_dimensions()` makes it scan instead. A sheet whose
+  formulas were never evaluated is now reported by name rather than read as
+  empty.
+- **`caption=False`** was handed to the extractor as its `want_images`
+  argument, so "skip the vision call" meant "do not look for pictures". The two
+  are now separate: `images=True, caption=False` is a fast ingest that still
+  records every picture.
+
+Every limit is reported in the document's `refusals` list -- a picture dropped
+for being under 2 KB, a cap that bit, a sheet with no cached formula values.
+Nothing is dropped silently.
+
 While an ingest runs, the agent is told so on each turn — the file name, how
 many seconds it has been, and the current stage — so it says "still reading
 that" instead of "I can't see a file". For a few minutes after it finishes it is

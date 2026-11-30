@@ -235,8 +235,16 @@ def test_formats() -> bool:
 
         doc = ingest.ingest_file(str(make_image(d)), caption=False)
         check("image records itself as an image", doc.kind == "png", doc.kind)
-        check("image has no text block until OCR/vision",
-              doc.blocks == [], doc.blocks)
+        # An image with no OCR text and no caption used to produce NO block at
+        # all, so its locator never reached the index: extracted, counted, and
+        # invisible. It now gets a placeholder that says a picture is there and
+        # that nothing read it, so the locator is citable and a model cannot
+        # mistake the silence for an empty picture.
+        check("image gets a citable placeholder when nothing read it",
+              len(doc.blocks) == 1 and doc.blocks[0][1].startswith("[picture at"),
+              doc.blocks)
+        check("the placeholder does not pretend to describe the picture",
+              "No text was read" in doc.blocks[0][1], doc.blocks[0][1])
         check("image carries a sha256", doc.images and doc.images[0]["sha256"],
               doc.images)
     return _ok
@@ -399,9 +407,12 @@ def test_bulk() -> bool:
         check("the unreadable one was skipped, not counted",
               r["unsupported_skipped"] == 0, r)
         check("text files were written for the indexer",
-              r["indexed_files"] == 6, r["indexed_files"])
-        check("the image produced no text (no OCR here)",
-              r["indexed_files"] == r["documents"] - 1, r["indexed_files"])
+              r["indexed_files"] == 7, r["indexed_files"])
+        # The image used to be the one document with no text file, because a
+        # picture that produced no OCR text produced no block. It now writes a
+        # placeholder, so every document is indexable -- which is the point.
+        check("the image is indexed too, via its placeholder",
+              r["indexed_files"] == r["documents"], r["indexed_files"])
 
         # Every written file must carry the locator as a heading, or a citation
         # cannot be resolved against what the index stored.

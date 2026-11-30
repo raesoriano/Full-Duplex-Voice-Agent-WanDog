@@ -246,7 +246,12 @@ class IngestWorker:
 
         result = ingest.ingest_dir(
             path, corpus_dir=self.corpus_dir, jail_dir=self.jail_dir,
-            caption=self.caption, on_event=on_event)
+            caption=self.caption, on_event=on_event,
+            # Pictures are always extracted. Captions are opt-in (see
+            # __init__); extraction is not, because a corpus with no
+            # image blocks looks identical to a parser that cannot see
+            # images -- and that was the bug report.
+            images=True)
         result["elapsed"] = round(time.time() - started, 2)
         with self._lock:
             self.results.append(result)
@@ -351,7 +356,8 @@ def ingest_now(path: str, *, caption: bool = True,
     os.makedirs(corpus, exist_ok=True)
     os.makedirs(jail, exist_ok=True)
     result = ingest.ingest_dir(path, corpus_dir=corpus, jail_dir=jail,
-                               caption=caption, on_event=on_event)
+                               caption=caption, on_event=on_event,
+                               images=True)
     # Record what was ingested in the session notes, so the handover file says
     # what the session was given (§2's reason for notes existing).
     if config.SESSION_ID:

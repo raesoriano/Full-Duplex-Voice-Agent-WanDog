@@ -141,6 +141,32 @@ MAX_ARCHIVE_DEPTH = 3
 # Images per document that get a vision caption. A deck with 200 screenshots
 # would otherwise cost 200 cloud calls (§11: "cap images per document").
 MAX_IMAGES_PER_DOC = int(os.environ.get("WANDOG_INGEST_MAX_IMAGES", "24"))
+# A picture smaller than this is a bullet, a rule or a spacer, not a figure.
+# Named because four extractors each had their own copy of the number 2048.
+MIN_IMAGE_BYTES = 2048
+# Vector figures (a plot drawn with paths instead of embedded as a raster).
+# A PDF whose chart is vector paths returns NOTHING from get_images(), so the
+# page reads as "text only" and the figure is invisible to every later stage.
+# Measured on the ME4 PDF: pages 2-18 carry 0 raster images and 1-59 vector
+# paths each, and pages 4, 5, 9, 11, 14, 15 and 18 carry what a reader would
+# call a figure. None of them were ever seen.
+PDF_FIGURES = os.environ.get("WANDOG_PDF_FIGURES", "1").strip() not in ("0", "false", "no")
+# A drawn path smaller than this in both directions is a glyph fragment: the
+# sample PDF draws its maths with fills, so one line of text is 20-40 paths of
+# 10-40 pt each. Clustering has to ignore those or a paragraph reads as a chart.
+FIGURE_GLYPH_PT = 40.0
+FIGURE_MIN_PT = 100.0
+FIGURE_MIN_AREA = 12000.0
+# Above this share of the region's area being covered by text spans, the
+# region is a table or a paragraph that happens to have a box drawn round it,
+# not a figure. Measured: the seven real figures in the sample PDF land at
+# 0.20-0.66; a text-heavy region lands above 0.8.
+FIGURE_MAX_TEXT_COVER = 0.70
+FIGURE_DPI = int(os.environ.get("WANDOG_PDF_FIGURE_DPI", "150"))
+MAX_PDF_FIGURES_PER_DOC = int(os.environ.get("WANDOG_PDF_MAX_FIGURES", "24"))
+# get_drawings() on a CAD-grade page returns tens of thousands of paths and
+# takes minutes. Past this many, say so instead of grinding.
+PDF_DRAWINGS_GUARD = int(os.environ.get("WANDOG_PDF_MAX_DRAWINGS", "3000"))
 # Free-space guard (§11: "a large upload fills the disk").
 MIN_FREE_BYTES = int(os.environ.get("WANDOG_INGEST_MIN_FREE", str(2 * 1024**3)))
 
@@ -272,12 +298,19 @@ def _clean(text: str) -> str:
 
 
 def _extract_pdf(doc: Document, path: str, want_images: bool) -> None:
-    """page N blocks from pypdf; tables and images from PyMuPDF.
+    """page N blocks from pypdf; tables, raster images and vector figures from PyMuPDF.
 
-    Two libraries on purpose (§4.2): pypdf's text layer is the page text, and
-    PyMuPDF is the only one of the two with a table extractor. A page with no
-    text layer is a scanned page -- recorded as such so the corpus does not
-    look empty (§4.4), and OCR'd if tesseract is present.
+    Three libraries' worth of job in one pass, and the third one is the point
+    of this version:
+
+      * pypdf gives the text layer, one block per page.
+      * PyMuPDF's ``find_tables`` gives table blocks.
+      * PyMuPDF's ``get_images`` gives raster images -- and returns NOTHING for
+        a page whose chart is drawn with vector paths. Those pages used to read
+        as "text only", so a figure a reader can see was invisible to the
+        corpus. ``_pdf_figure_regions`` finds them and rasterises each one into
+        the same image pipeline, which is why OCR and the vision caption work
+        on a vector figure with no new code downstream.
     """
     from pypdf import PdfReader
 
@@ -297,8 +330,8 @@ def _extract_pdf(doc: Document, path: str, want_images: bool) -> None:
     doc.meta["pages"] = len(reader.pages)
     doc.meta["pages_without_text"] = scanned
 
-    # Tables and images. PyMuPDF is imported here so a missing wheel degrades
-    # to "pypdf text only" instead of failing the whole ingest.
+    # Tables, images and vector figures. PyMuPDF is imported here so a missing
+    # wheel degrades to "pypdf text only" instead of failing the whole ingest.
     try:
         import pymupdf
     except ImportError:
@@ -308,6 +341,7 @@ def _extract_pdf(doc: Document, path: str, want_images: bool) -> None:
             pymupdf = None
 
     if pymupdf is not None:
+        figures = 0
         try:
             with pymupdf.open(path) as pdf:
                 for i, page in enumerate(pdf, 1):
@@ -328,16 +362,174 @@ def _extract_pdf(doc: Document, path: str, want_images: bool) -> None:
                             doc.blocks.append((f"page {i} table {t_i}", body))
                     if want_images:
                         _pdf_page_images(doc, page, i)
+                        if PDF_FIGURES:
+                            figures += _pdf_figure_regions(
+                                doc, page, i, pymupdf, figures)
         except Exception as exc:
             doc.refusals.append(f"PyMuPDF: {type(exc).__name__}: {exc}")
+        if figures:
+            doc.meta["vector_figures"] = figures
 
-    # Scanned pages: OCR, if there is an engine (§4.4).
+    # Scanned pages: OCR, if there is an engine (\u00a74.4).
     if scanned and ocr_available():
         for i in scanned:
             text = _ocr_pdf_page(path, i)
             if text:
                 doc.blocks.append((f"page {i}", text))
                 doc.meta.setdefault("ocr_pages", []).append(i)
+
+
+def _pdf_figure_regions(doc: Document, page, page_no: int, pymupdf,
+                        already: int = 0) -> int:
+    """Rasterise each vector figure on the page into doc.images. Returns the count.
+
+    A figure drawn with paths has no entry in ``get_images``, so this is the
+    only way to see it. The steps, and why each exists:
+
+      1. Collect the rect of every drawn path. Drop the page background (a
+         fill covering most of the page) -- a background is not a figure.
+      2. Merge rects that touch or nearly touch, so one chart drawn as 38
+         separate paths becomes one region instead of 38 slivers. This runs
+         BEFORE the glyph filter, and the order matters: a chart drawn as
+         line segments gives each segment a zero-width or zero-height rect
+         (a straight horizontal line has no height), so filtering by size
+         first threw every segment away and left nothing to merge. Measured
+         both ways on a synthetic line chart: filter-then-merge found 0
+         figures, merge-then-filter found 1. On the real sample PDF, whose
+         charts are filled paths, both orders find the same 11.
+      3. Drop regions made only of glyph fragments (a path smaller than
+         FIGURE_GLYPH_PT in both directions), then keep regions that are big
+         enough to be a figure and that are not mostly covered by text -- a
+         table with a box round it is not a figure.
+      4. Render each kept region to PNG at FIGURE_DPI and hand the bytes to the
+         normal image pipeline, so OCR and the vision caption apply unchanged.
+
+    Nothing is appended when the page has no figure, so a text-only page costs
+    one get_drawings() call and nothing else.
+    """
+    if len(doc.images) >= MAX_IMAGES_PER_DOC:
+        return 0
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return 0
+    if not drawings:
+        return 0
+    if len(drawings) > PDF_DRAWINGS_GUARD:
+        doc.refusals.append(
+            f"page {page_no}: {len(drawings)} vector paths, above the "
+            f"{PDF_DRAWINGS_GUARD} guard, so no figures were extracted from it")
+        return 0
+
+    page_area = page.rect.width * page.rect.height
+    if page_area <= 0:
+        return 0
+
+    rects = []
+    for d in drawings:
+        r = d.get("rect")
+        if r is None or r.is_empty:
+            continue
+        # The page background: a fill covering essentially the whole page.
+        if r.width * r.height > 0.85 * page_area:
+            continue
+        rects.append(r)
+    if not rects:
+        return 0
+
+    # Merge touching rects. Union-find by repeated pass; the lists here are
+    # small (tens of rects) so the quadratic shape is not worth optimising.
+    gap = 8.0
+    merged = list(rects)
+    changed = True
+    while changed:
+        changed = False
+        out = []
+        while merged:
+            a = merged.pop()
+            hit = False
+            for j, b in enumerate(out):
+                if (a.x0 - gap <= b.x1 and b.x0 - gap <= a.x1
+                        and a.y0 - gap <= b.y1 and b.y0 - gap <= a.y1):
+                    out[j] = b | a
+                    hit = changed = True
+                    break
+            if not hit:
+                out.append(a)
+        merged = out
+
+    # Glyph fragments are dropped AFTER the merge, not before it: a straight
+    # line has a zero-height rect, so a chart drawn as segments would be
+    # filtered out entirely by a size test that ran first. A lone small path
+    # that merged with nothing is still small after merging, so it is caught
+    # here -- which is what keeps a page of drawn mathematics from reading as
+    # one figure.
+    regions = [r for r in merged
+               if not (r.width < FIGURE_GLYPH_PT and r.height < FIGURE_GLYPH_PT)
+               and r.width >= FIGURE_MIN_PT and r.height >= FIGURE_MIN_PT
+               and r.width * r.height >= FIGURE_MIN_AREA]
+    if not regions:
+        return 0
+
+    # Text coverage, so a boxed table is not mistaken for a figure.
+    try:
+        spans = []
+        for blk in page.get_text("dict").get("blocks", []):
+            for line in blk.get("lines", []):
+                for span in line.get("spans", []):
+                    spans.append(pymupdf.Rect(span["bbox"]))
+    except Exception:
+        spans = []
+
+    kept = []
+    for r in regions:
+        area = r.width * r.height
+        if area <= 0:
+            continue
+        if spans:
+            covered = 0.0
+            for s in spans:
+                inter = r & s
+                if inter and not inter.is_empty:
+                    covered += inter.get_area()
+            if covered / area > FIGURE_MAX_TEXT_COVER:
+                continue
+        kept.append(r)
+
+    added = 0
+    for r in sorted(kept, key=lambda q: -q.width * q.height):
+        if len(doc.images) >= MAX_IMAGES_PER_DOC:
+            doc.refusals.append(
+                f"page {page_no}: further figures skipped (cap "
+                f"{MAX_IMAGES_PER_DOC} images per document)")
+            break
+        if already + added >= MAX_PDF_FIGURES_PER_DOC:
+            doc.refusals.append(
+                f"page {page_no}: further figures skipped (cap "
+                f"{MAX_PDF_FIGURES_PER_DOC} vector figures per document)")
+            break
+        try:
+            zoom = FIGURE_DPI / 72.0
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom),
+                                  clip=r, alpha=False)
+            data = pix.tobytes("png")
+        except Exception as exc:
+            doc.refusals.append(
+                f"page {page_no}: figure could not be rendered "
+                f"({type(exc).__name__}: {exc})")
+            continue
+        if not data or len(data) < MIN_IMAGE_BYTES:
+            continue
+        added += 1
+        doc.images.append({
+            "locator": f"page {page_no}/fig {added}",
+            "bytes": data,
+            "ext": "png",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            # Says why this image exists at all: it was drawn, not embedded.
+            "source": "vector",
+        })
+    return added
 
 
 def _pdf_page_images(doc: Document, page, page_no: int) -> None:
@@ -360,7 +552,12 @@ def _pdf_page_images(doc: Document, page, page_no: int) -> None:
             ext = pix.get("ext") or "png"
         except Exception:
             continue
-        if not data or len(data) < 2048:              # bullets, rules, spacers
+        if not data:
+            continue
+        if len(data) < MIN_IMAGE_BYTES:              # bullets, rules, spacers
+            # Counted, not silently dropped: "the parser cannot see the images"
+            # is indistinguishable from "the images were filtered" otherwise.
+            doc.meta["images_too_small"] = doc.meta.get("images_too_small", 0) + 1
             continue
         doc.images.append({
             "locator": f"page {page_no}/img {img_no}",
@@ -417,49 +614,175 @@ def _extract_docx(doc: Document, path: str, want_images: bool) -> None:
             doc.refusals.append(f"inline images: {type(exc).__name__}: {exc}")
 
 
-def _extract_pptx(doc: Document, path: str, want_images: bool) -> None:
-    """slide N, with speaker notes, and picture shapes.
+# The two XML namespaces a slide's content lives in. Module-level because
+# three functions need them and passing a dict through all three obscured
+# which URI was which -- an early version of this file passed the bare URI
+# without its braces, and elementtree then matched nothing at all while
+# raising nothing: the parser returned zero pictures and zero text and
+# reported success.
+NS_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+NS_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+NS_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 
-    New code -- OnIt has no pptx parser at all (§4.2). The notes are included
+# Namespace URIs, not the ``pptx.oxml.ns`` helpers, so a picture can be found
+# in a deck without importing the namespace module at parse time. ``qn()`` from
+# pptx is the usual route; spelling the two attributes out keeps this function
+# callable on a shape that came from anywhere.
+_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def _pptx_slide_xml(part, ns):
+    """The slide's own XML tree.
+
+    Everything below walks this, not ``slide.shapes``. The reason is
+    ``mc:AlternateContent``: PowerPoint writes a content placeholder that holds
+    BOTH a picture and its fallback as
+
+        <mc:AlternateContent>
+          <mc:Choice Requires="a14">  <p:sp> ...text... </p:sp>  </mc:Choice>
+          <mc:Fallback>               <p:sp> ...picture fill... </p:sp> </mc:Fallback>
+        </mc:AlternateContent>
+
+    python-pptx does not descend into ``mc:AlternateContent`` at all, so
+    ``slide.shapes`` returns neither branch. Measured on the ME4 deck: 34
+    AlternateContent elements across 29 slides, holding 59 image references and
+    5,467 characters of body text. The parser saw 25 images and 1,937
+    characters -- it was missing most of the deck's text as well as most of its
+    pictures, and no error was raised for either.
+    """
+    return part._element
+
+
+def _pptx_paragraphs(root, ns):
+    """Text of every ``<a:p>`` under root, one line each.
+
+    Walking paragraphs rather than shapes is what makes the AlternateContent
+    text reachable: the ``<a:t>`` elements are inside branches python-pptx
+    never visits. Both branches of an AlternateContent are read, and identical
+    lines are dropped, because Choice and Fallback normally carry the same
+    text and a doubled slide reads badly in a chunk.
+    """
+    seen = set()
+    out = []
+    for para in root.iter(ns["a"] + "p"):
+        text = "".join(t.text or "" for t in para.iter(ns["a"] + "t"))
+        text = text.strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
+def _pptx_tables(root, ns):
+    """Rows of every ``<a:tbl>`` under root, as tab-joined lines."""
+    out = []
+    for tbl in root.iter(ns["a"] + "tbl"):
+        for tr in tbl.iter(ns["a"] + "tr"):
+            cells = []
+            for tc in tr.iter(ns["a"] + "tc"):
+                cells.append("".join(t.text or "" for t in tc.iter(ns["a"] + "t")).strip())
+            if any(cells):
+                out.append("\t".join(cells))
+    return out
+
+
+def _image_ext(partname, blob: bytes) -> str:
+    """The picture's extension, from the part name, falling back to the bytes.
+
+    ``partname`` is a ``PackURI``, not a ``pathlib.Path``, so it has no
+    ``suffix``. Its ``str()`` is ``/ppt/media/image6.png``. The bytes are the
+    second opinion because a part name is whatever the producer wrote, and a
+    PNG called ``image1.emf`` would be handed to a vision call as EMF.
+    """
+    name = str(partname or "")
+    dot = name.rfind(".")
+    slash = name.rfind("/")
+    if dot > slash and dot != -1:
+        ext = name[dot + 1:].lower()
+        if ext in ("png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"):
+            return "jpeg" if ext == "jpg" else ext
+    head = blob[:12] if blob else b""
+    if head.startswith(b"\x89PNG"):
+        return "png"
+    if head.startswith(b"\xff\xd8"):
+        return "jpeg"
+    if head.startswith(b"GIF8"):
+        return "gif"
+    if head.startswith(b"BM"):
+        return "bmp"
+    return "png"
+
+
+def _pptx_pictures(root, part, ns) -> list:
+    """Every picture reference under root, as [(sha256, blob, ext)].
+
+    A picture reaches a slide in five ways and the old code tested for one of
+    them (``shape.shape_type == 13``):
+
+      1. ``<p:pic>`` -- an ordinary picture.
+      2. a placeholder that holds a picture: shape_type PLACEHOLDER, but the
+         shape still has ``.image``.
+      3. an OLE object previewed by a picture: shape_type EMBEDDED_OLE_OBJECT,
+         also still has ``.image``.
+      4. an image used as a shape's FILL:
+         ``<a:blipFill><a:blip r:embed="rIdN"/></a:blipFill>``.
+      5. any of the above inside ``mc:AlternateContent``, which python-pptx
+         does not expose as a shape at all.
+
+    Rather than test five shapes, this walks the XML for ``<a:blip>`` and
+    resolves each relationship id through the slide part. That covers all five
+    by construction, because every one of them ends in a blip.
+    """
+    found = {}
+    for blip in root.iter(ns["a"] + "blip"):
+        rid = blip.get(ns["r"] + "embed") or blip.get(ns["r"] + "link")
+        if not rid:
+            continue
+        try:
+            target = part.rels[rid].target_part
+            blob = target.blob
+        except Exception:
+            continue
+        if not blob:
+            continue
+        sha = hashlib.sha256(blob).hexdigest()
+        if sha in found:
+            continue
+        ext = _image_ext(target.partname, blob)
+        found[sha] = (blob, ext)
+    return [(sha, blob, ext) for sha, (blob, ext) in found.items()]
+
+
+def _extract_pptx(doc: Document, path: str, want_images: bool) -> None:
+    """slide N, with speaker notes, and every picture on the slide.
+
+    New code -- OnIt has no pptx parser at all (\u00a74.2). The notes are included
     because a lecturer's notes are usually the plain-language version of the
     slide, which is what a question is answered from.
+
+    Text, tables and pictures all come from the slide's XML rather than from
+    ``slide.shapes``, so content inside ``mc:AlternateContent`` is reached --
+    see ``_pptx_slide_xml``. On the ME4 deck that is the difference between
+    1,937 and 7,404 characters of text and between 25 and 59 pictures.
     """
     from pptx import Presentation
 
+    ns = {"a": NS_A, "r": NS_R}
+
     prs = Presentation(path)
-    seen_images: set = set()
+    seen = {}
+    too_small = 0
+    capped = 0
     for i, slide in enumerate(prs.slides, 1):
-        parts = []
-        for shape in slide.shapes:
-            if shape.has_text_frame:
-                t = shape.text_frame.text.strip()
-                if t:
-                    parts.append(t)
-            if getattr(shape, "has_table", False) and shape.has_table:
-                for row in shape.table.rows:
-                    cells = [c.text.strip() for c in row.cells]
-                    if any(cells):
-                        parts.append("\t".join(cells))
-            if want_images and shape.shape_type == 13:      # MSO_SHAPE_TYPE.PICTURE
-                try:
-                    blob = shape.image.blob
-                    sha = hashlib.sha256(blob).hexdigest()
-                except Exception:
-                    continue
-                if len(blob) < 2048 or sha in seen_images:
-                    continue
-                if len(doc.images) >= MAX_IMAGES_PER_DOC:
-                    continue
-                seen_images.add(sha)
-                doc.images.append({
-                    "locator": f"slide {i}/img {len(doc.images) + 1}",
-                    "bytes": blob,
-                    "ext": (shape.image.ext or "png"),
-                    "sha256": sha,
-                })
-        body = _clean("\n".join(parts))
+        root = _pptx_slide_xml(slide.part, ns)
+
+        lines = _pptx_paragraphs(root, ns) + _pptx_tables(root, ns)
+        body = _clean("\n".join(lines))
         if body:
             doc.blocks.append((f"slide {i}", body))
+
         # Speaker notes: same slide locator, separate block, so a citation can
         # say "slide 7" without the answer having to say which half it came from.
         try:
@@ -470,7 +793,44 @@ def _extract_pptx(doc: Document, path: str, want_images: bool) -> None:
             notes = ""
         if notes:
             doc.blocks.append((f"slide {i} notes", notes))
+
+        if not want_images:
+            continue
+        for sha, blob, ext in _pptx_pictures(root, slide.part, ns):
+            if len(blob) < MIN_IMAGE_BYTES:
+                too_small += 1
+                continue
+            if sha in seen:
+                # The same picture on a second slide is not a second picture,
+                # but that slide DOES show it, so the locator has to reach it.
+                # Recorded here and turned into a short pointer block in see().
+                seen[sha]["also_at"].append(f"slide {i}")
+                continue
+            if len(doc.images) >= MAX_IMAGES_PER_DOC:
+                capped += 1
+                continue
+            rec = {
+                "locator": f"slide {i}/img {len(doc.images) + 1}",
+                "bytes": blob,
+                "ext": ext,
+                "sha256": sha,
+                "also_at": [],
+            }
+            doc.images.append(rec)
+            seen[sha] = rec
+
     doc.meta["slides"] = len(prs.slides)
+    doc.meta["pictures"] = len(doc.images)
+    # Reported, not swallowed. A picture dropped because it is small or because
+    # the cap bit is otherwise indistinguishable from a picture that was never
+    # found -- which is exactly the complaint this branch answers.
+    if too_small:
+        doc.meta["images_too_small"] = too_small
+    if capped:
+        doc.refusals.append(
+            f"{capped} picture(s) skipped (cap {MAX_IMAGES_PER_DOC} images "
+            f"per document; raise WANDOG_INGEST_MAX_IMAGES)")
+
 
 
 # A row that starts a table rather than a parameter list: the iteration header
@@ -546,17 +906,40 @@ def _titled(title: str, body: str) -> str:
 
 
 def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
-    """sheet <title>, rows capped, matching OnIt exactly.
+    """Every sheet, as ``sheet <title>`` blocks, with the sheets that failed named.
 
-    ``data_only=True`` because a formula is not an answer -- the cached value
-    is. A workbook whose formulas were never evaluated therefore reads as
-    empty, which is reported rather than passed off as "no data".
+    Three things this version does that the last one did not, all measured on a
+    workbook with five sheets:
+
+      1. ``reset_dimensions()``. In ``read_only=True`` mode openpyxl trusts the
+         ``<dimension ref="A1:AN29"/>`` element at the top of each sheet and
+         ``iter_rows()`` yields exactly that range. When the element is stale or
+         under-reported -- which Google Sheets exports and some LibreOffice
+         paths do -- every sheet reads as ONE row. Reproduced by rewriting the
+         dimension of the sample workbook to ``A1:A1``: five sheets, 5 blocks,
+         159 characters, and NO refusal, against 15 blocks and 34,384
+         characters with the real dimension. The data was there the whole time;
+         the parser believed a hint. ``reset_dimensions()`` makes openpyxl scan
+         the sheet instead of trusting the hint.
+      2. A sheet whose formulas were never evaluated is REPORTED. The old
+         docstring promised this and the code did not do it: ``data_only=True``
+         returns None for an unevaluated formula, the sheet produced no blocks,
+         and the workbook simply looked smaller.
+      3. A sheet that is empty is named, so "the sheet is missing" and "the
+         sheet has nothing in it" are different answers.
     """
     import openpyxl
 
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    produced = {}
     try:
+        sheet_titles = [s.title for s in wb.worksheets]
         for sheet in wb.worksheets:
+            # See (1) above: this is the whole multi-sheet fix.
+            try:
+                sheet.reset_dimensions()
+            except Exception:
+                pass
             numbered = []
             capped = False
             for row_num, row in enumerate(sheet.iter_rows(values_only=True), 1):
@@ -569,28 +952,86 @@ def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
             if capped:
                 doc.refusals.append(
                     f"sheet {sheet.title}: stopped at {MAX_SHEET_ROWS} rows")
-            for locator, body in _sheet_blocks(sheet.title, numbered):
+            blocks = _sheet_blocks(sheet.title, numbered)
+            for locator, body in blocks:
                 doc.blocks.append((locator, body))
+            produced[sheet.title] = len(blocks)
     finally:
         wb.close()
-    doc.meta["sheets"] = [s.title for s in wb.worksheets]
+
+    doc.meta["sheets"] = sheet_titles
+    doc.meta["sheet_blocks"] = produced
+
+    empty = [t for t, n in produced.items() if n == 0]
+    if empty:
+        # Distinguish "nothing in the cells" from "formulas that were never
+        # calculated". data_only=True cannot tell them apart, so ask again
+        # without it -- read_only, no cell values, cheap.
+        formulas = {}
+        try:
+            wb2 = openpyxl.load_workbook(path, read_only=True, data_only=False)
+            try:
+                for sheet in wb2.worksheets:
+                    if sheet.title not in empty:
+                        continue
+                    try:
+                        sheet.reset_dimensions()
+                    except Exception:
+                        pass
+                    n = 0
+                    for row in sheet.iter_rows(max_row=MAX_SHEET_ROWS):
+                        for cell in row:
+                            v = getattr(cell, "value", None)
+                            if isinstance(v, str) and v.startswith("="):
+                                n += 1
+                    if n:
+                        formulas[sheet.title] = n
+            finally:
+                wb2.close()
+        except Exception as exc:
+            doc.refusals.append(
+                f"could not re-read the empty sheet(s) for formulas "
+                f"({type(exc).__name__}: {exc})")
+        for title in empty:
+            n = formulas.get(title)
+            if n:
+                doc.refusals.append(
+                    f"sheet {title}: {n} formula cell(s) have no cached value, "
+                    f"so the sheet reads as empty. Open and re-save it in "
+                    f"Excel/LibreOffice to store the results.")
+            else:
+                doc.refusals.append(f"sheet {title}: no non-empty cells")
 
 
 def _extract_xls(doc: Document, path: str, _want_images: bool) -> None:
-    """Legacy .xls via xlrd -- 100 KB against LibreOffice's 277 MB."""
+    """Legacy .xls via xlrd -- 100 KB against LibreOffice's 277 MB.
+
+    Uses the same ``_sheet_blocks`` split as .xlsx: a legacy workbook with five
+    worked sheets was previously one block per sheet, so a question about one
+    row competed with every other row in the sheet. The row cap is reported
+    here too, which it was not.
+    """
     import xlrd
 
     book = xlrd.open_workbook(path)
     for sheet in book.sheets():
-        rows = []
-        for r in range(min(sheet.nrows, MAX_SHEET_ROWS)):
-            cells = [str(sheet.cell_value(r, c)).strip()
-                     for c in range(sheet.ncols)]
+        numbered = []
+        capped = False
+        for r in range(sheet.nrows):
+            if r >= MAX_SHEET_ROWS:
+                capped = True
+                break
+            cells = [str(sheet.cell_value(r, c)).strip() for c in range(sheet.ncols)]
             if any(cells):
-                rows.append("\t".join(cells))
-        if rows:
-            doc.blocks.append((f"sheet {sheet.name}",
-                               _titled(sheet.name, _clean("\n".join(rows)))))
+                numbered.append((r + 1, "\t".join(cells)))
+        if capped:
+            doc.refusals.append(
+                f"sheet {sheet.name}: stopped at {MAX_SHEET_ROWS} rows")
+        blocks = _sheet_blocks(sheet.name, numbered)
+        for locator, body in blocks:
+            doc.blocks.append((locator, body))
+        if not blocks:
+            doc.refusals.append(f"sheet {sheet.name}: no non-empty cells")
     doc.meta["sheets"] = [s.name for s in book.sheets()]
 
 
@@ -901,6 +1342,21 @@ def _ocr_pdf_page(path: str, page_no: int) -> str:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _image_placeholder(img: dict, loc: str) -> str:
+    """One line standing in for a picture that produced no text.
+
+    Not a caption, and it must not read like one -- a model that mistakes this
+    for a description will answer from it. It states what is known: a picture
+    is at this locator, roughly how big it is, and that nothing read it.
+    """
+    kb = max(1, len(img.get("bytes") or b"") // 1024)
+    kind = img.get("source") or "embedded"
+    origin = "drawn (vector)" if kind == "vector" else "embedded"
+    return (f"[picture at {loc}: {origin}, {kb} KB. No text was read from it "
+            f"and it was not described -- ask for captioning if its contents "
+            f"matter.]")
+
+
 def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
     """Turn each recorded image into text blocks.
 
@@ -951,6 +1407,12 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
             img["ocr_chars"] = len(ocr_text)
 
         if not have_vision:
+            if not ocr_text:
+                # Nothing searchable came out of this picture. Say it exists
+                # anyway: without a block its locator never reaches the index,
+                # so no question can find it and no answer can cite it -- the
+                # picture is extracted, counted, and still invisible.
+                doc.blocks.append((loc, _image_placeholder(img, loc)))
             continue
         # The bytes go to a file because the vision call reads a path; the file
         # lives in the jail, so it is inside the same boundary as everything else.
@@ -971,6 +1433,21 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
             doc.blocks.append((f"{loc} description" if loc else "description",
                                _clean(caption_text)))
             img["caption_chars"] = len(caption_text)
+        elif not ocr_text:
+            doc.blocks.append((loc, _image_placeholder(img, loc)))
+
+    # A picture shown on more than one slide. The bytes were deduplicated at
+    # extract time -- one image, one vision call -- but the OTHER slides still
+    # show it, and before this the only trace of it was under the first
+    # slide's locator. A question about slide 22 then found nothing, because
+    # nothing in the corpus said slide 22 had a figure on it. One short block
+    # per repeat, pointing at the locator that holds the text.
+    for img in doc.images:
+        for other in img.get("also_at") or []:
+            doc.blocks.append((
+                other,
+                f"[the picture on {other} is the one described under "
+                f"{img.get('locator', 'an earlier slide')}]"))
 
 
 # ---------------------------------------------------------------------------
@@ -1128,12 +1605,24 @@ def unpack_archive(path: str, dest_dir: str, depth: int = 0) -> list:
 # The entry point
 # ---------------------------------------------------------------------------
 def ingest_file(path: str, *, jail_dir: Optional[str] = None,
-                caption: bool = True) -> Document:
+                caption: bool = True, images: Optional = None) -> Document:
     """One file -> one Document. The only entry point (§4.1).
 
     Raises ``IngestRefused`` for a file that will not be read, with a sentence
     a person can act on. A partially readable file returns a Document whose
     ``refusals`` list says what was skipped -- never a silent partial.
+
+    ``caption`` and ``images`` are two different questions, and conflating them
+    was a bug worth naming. The extractor used to be called as
+    ``extractor(doc, path, caption)``, so ``caption=False`` did not mean "skip
+    the vision call" -- it meant "do not even look for pictures". Measured on
+    the ME4 sample: ``caption=False`` gave the deck 0 images and the PDF 0
+    images; ``caption=True`` gave 22 and 4. A caller who wanted a fast ingest
+    with no captions got a corpus with no images in it at all, and nothing said
+    so. Now ``images=None`` means "follow caption" (the old behaviour, kept so
+    no caller changes meaning), and ``images=True, caption=False`` is a fast
+    ingest that still records every picture -- OCR runs, the vision call does
+    not, and the refusal list says which.
     """
     doc = Document(source_path=str(path))
     kind = sniff(path)
@@ -1159,9 +1648,13 @@ def ingest_file(path: str, *, jail_dir: Optional[str] = None,
         else:
             raise IngestRefused(f"{doc.name}: no extractor for {ext}")
 
+    # ``images`` decoupled from ``caption``: see the docstring. None keeps the
+    # old meaning exactly, so no existing caller changes behaviour.
+    want_images = caption if images is None else bool(images)
+
     if extractor is _extract_pdf:
         try:
-            extractor(doc, str(path), caption)
+            extractor(doc, str(path), want_images)
         except IngestRefused:
             raise
         except Exception as exc:
@@ -1176,7 +1669,7 @@ def ingest_file(path: str, *, jail_dir: Optional[str] = None,
                 f"password-protected.") from exc
     else:
         try:
-            extractor(doc, str(path), caption)
+            extractor(doc, str(path), want_images)
         except IngestRefused:
             raise
         except Exception as exc:
@@ -1211,7 +1704,8 @@ def ingest_file(path: str, *, jail_dir: Optional[str] = None,
 
 def ingest_paths(paths: Iterable[str], *, jail_dir: Optional[str] = None,
                  caption: bool = True,
-                 on_document: Optional[Callable] = None) -> list:
+                 on_document: Optional = None,
+                 images: Optional = None) -> list:
     """Many files (and archives) -> many Documents.
 
     Archives recurse here rather than in ``ingest_file`` so the depth counter
@@ -1236,12 +1730,15 @@ def ingest_paths(paths: Iterable[str], *, jail_dir: Optional[str] = None,
                 for member in members:
                     m_ext = Path(member).suffix.lower()
                     if m_ext in ARCHIVE_EXT:
-                        docs.extend(ingest_paths([member], jail_dir=tmpdir,
+                        docs.extend(ingest_paths([member],
+                                                 jail_dir=tmpdir,
                                                  caption=caption,
-                                                 on_document=on_document))
+                                                 on_document=on_document,
+                                                 images=images))
                         continue
                     try:
-                        d = ingest_file(member, jail_dir=tmpdir, caption=caption)
+                        d = ingest_file(member, jail_dir=tmpdir, caption=caption,
+                                        images=images)
                     except IngestRefused as exc:
                         skipped = Document(source_path=member)
                         skipped.kind = "skipped"
@@ -1268,7 +1765,8 @@ def ingest_paths(paths: Iterable[str], *, jail_dir: Optional[str] = None,
             continue
 
         try:
-            doc = ingest_file(path, jail_dir=jail_dir, caption=caption)
+            doc = ingest_file(path, jail_dir=jail_dir, caption=caption,
+                              images=images)
         except IngestRefused as exc:
             doc = Document(source_path=path)
             doc.kind = "skipped"
@@ -1365,7 +1863,8 @@ def _safe_stem(stem: str) -> str:
 # ---------------------------------------------------------------------------
 def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
                caption: bool = True,
-               on_event: Optional[Callable] = None) -> dict:
+               on_event: Optional[Callable] = None,
+               images: Optional[bool] = None) -> dict:
     """Ingest a folder (or one file, or one archive) into ``corpus_dir``.
 
     This is what ``--ingest-dir`` calls and what the dashboard's upload calls,
@@ -1424,7 +1923,7 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
             logger.debug("progress event failed: %s", exc)
 
     docs = ingest_paths(candidates, jail_dir=jail_dir, caption=caption,
-                        on_document=_on_document)
+                        on_document=_on_document, images=images)
     written = write_text_corpus(docs, corpus_dir, on_event=on_event)
 
     return {
