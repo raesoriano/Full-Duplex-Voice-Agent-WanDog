@@ -175,11 +175,27 @@ def test_mic_toggle_writes_state() -> None:
 def test_placeholders_are_disabled() -> None:
     _seed({"kind": "session_start", "ts": time.time()})
     at = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    for key in ("attachph_btn", "modelph_btn"):
-        btn = [b for b in at.button if b.key == key]
-        assert btn, f"{key} placeholder is missing"
-        assert btn[0].disabled, f"{key} placeholder is not disabled"
-    print("7. attach + model placeholders are disabled       OK")
+
+    # The model picker is still a placeholder: it must exist and be disabled,
+    # because a control that looks live and does nothing is worse than one that
+    # says "coming soon".
+    btn = [b for b in at.button if b.key == "modelph_btn"]
+    assert btn, "modelph_btn placeholder is missing"
+    assert btn[0].disabled, "modelph_btn placeholder is not disabled"
+
+    # The attach control is NOT a placeholder any more (ME4 §6 point 2): it is
+    # a working uploader inside a popover. Asserting a disabled `attachph_btn`
+    # here is what kept a dead test green after the placeholder was replaced --
+    # the assertion passed on a widget that no longer existed.
+    popover_keys = set()
+    for attr in ("popover", "button", "text_input", "file_uploader"):
+        for w in getattr(at, attr, []) or []:
+            k = getattr(w, "key", None)
+            if k:
+                popover_keys.add(k)
+    assert "attach_uploader" in popover_keys or "attachph" in popover_keys, (
+        f"the attach control is gone; widgets found: {sorted(popover_keys)}")
+    print("7. model placeholder disabled, attach uploader present  OK")
 
 
 def test_transcript_renders_without_markup_leak() -> None:

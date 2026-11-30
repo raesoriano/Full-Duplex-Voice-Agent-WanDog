@@ -24,9 +24,20 @@ from datetime import date, datetime
 from types import SimpleNamespace
 
 os.environ.pop("OLLAMA_API_KEY", None)  # force the free-tier path
+# This file proves OnIt's OWN search path is dated and parseable. Since news
+# gained a Tavily tier, a live news query is answered by Tavily before OnIt is
+# reached at all -- the spy below then recorded no call and the assertion
+# failed with "query was not upgraded to news: []", which says nothing about
+# OnIt. Pin the backend to onit so the thing under test is the thing tested;
+# the Tavily tier has its own file (test_news_tavily.py).
+os.environ["WANDOG_MCP_NEWS_BACKEND"] = "onit"
 
 import config
 import mcp_bridge
+
+assert config.MCP_NEWS_BACKEND == "onit", (
+    f"WANDOG_MCP_NEWS_BACKEND was ignored (got {config.MCP_NEWS_BACKEND!r}); "
+    "this test would silently measure Tavily instead of OnIt")
 
 
 def _parse_date(text: str):

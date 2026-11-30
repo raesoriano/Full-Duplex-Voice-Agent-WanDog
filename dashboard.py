@@ -72,6 +72,7 @@ MIC_CONTROL_FILE = Path(config.DASHBOARD_MIC_FILE)
 TYPED_FILE = Path(config.DASHBOARD_TYPED_FILE)
 STOP_FILE = Path(config.DASHBOARD_STOP_FILE)
 CLEAR_FILE = Path(config.DASHBOARD_CLEAR_FILE)
+UPLOAD_FILE = Path(config.DASHBOARD_UPLOAD_FILE)
 
 ASSETS = Path(__file__).parent / "assets"
 # The three icons in assets/, committed as-is:
@@ -507,11 +508,19 @@ header[data-testid="stHeader"] { display: none !important; }
 .st-key-micbtn button,
 .st-key-micbtn [data-testid="stBaseButton-secondary"] { color: var(--fw-text); }
 
-/* Placeholders for the features that come later (file upload, model picker).
-   Disabled buttons so the layout is final and the labels are visible, but
-   nothing pretends to work. */
-.st-key-attachph button, .st-key-modelph button,
-.st-key-attachph [data-testid="stBaseButton-secondary"],
+/* The attach control is a working uploader now (ME4 §6 point 2), so it is
+   styled like the mic button -- normal text colour, no dashed border, no
+   not-allowed cursor. It used to share the disabled-placeholder rule below,
+   back when it was a "coming soon" button; leaving it there made a control
+   that works look like one that does not. */
+.st-key-attachph button,
+.st-key-attachph [data-testid="stBaseButton-secondary"] {
+    color: var(--fw-text) !important;
+}
+
+/* The model picker really is still a placeholder: disabled so the layout is
+   final and the label is visible, but nothing pretends to work. */
+.st-key-modelph button,
 .st-key-modelph [data-testid="stBaseButton-secondary"] {
     color: var(--fw-faint) !important; border-style: dashed !important;
     cursor: not-allowed;
@@ -682,6 +691,38 @@ def send_typed(text: str) -> None:
 
 def request_stop() -> None:
     _drop(STOP_FILE, {"id": uuid.uuid4().hex, "ts": time.time()})
+
+
+def save_upload(name: str, data: bytes) -> str:
+    """Write an uploaded file into the session's uploads/ and return its path.
+
+    ME4 §6 point 2. The bytes go to disk HERE rather than through the control
+    file: a control file is a small JSON payload the agent polls four times a
+    second, and putting 20 MB of PDF in it would make every poll read 20 MB.
+
+    The destination is the session's ``work/uploads/``, which is the corpus
+    directory ``local_search`` is pointed at (config.MCP_DOCUMENTS_PATH), so the
+    file lands where the retriever already looks -- one index, not two (§4.0).
+    """
+    base_dir = Path(config.MCP_DOCUMENTS_PATH or config.MCP_DATA_PATH)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    # One path segment. The name arrives from the browser, so it is
+    # attacker-controlled: `..`, absolute paths and separators are all possible.
+    safe = Path(str(name or "upload").replace("\\", "/")).name.lstrip(".") or "upload"
+    target = base_dir / safe
+    n = 1
+    while target.exists():
+        stem, dot, ext = safe.rpartition(".")
+        target = base_dir / (f"{stem} ({n}){dot}{ext}" if dot else f"{safe} ({n})")
+        n += 1
+    target.write_bytes(data)
+    return str(target)
+
+
+def send_upload(path: str, name: str) -> None:
+    """Tell the agent a file has landed. The agent consumes this file."""
+    _drop(UPLOAD_FILE, {"id": uuid.uuid4().hex, "path": path, "name": name,
+                        "ts": time.time()})
 
 
 def request_clear() -> None:
@@ -1413,15 +1454,44 @@ with st.container(key="composer"):
     )
 
     with c_attach:
-        # Placeholder: file upload comes later.
-        with st.container(key="attachph"):
-            st.button(
-                "",
-                key="attachph_btn",
-                icon=":material/attach_file:",
-                disabled=True,
-                help="Attach a file (coming soon)",
+        # ME4 §6 point 2: a real uploader. A popover keeps the composer one row
+        # tall -- an inline uploader would push the text box off the fold the
+        # moment it appeared.
+        #
+        # The key is what the muted/secondary styling below hooks onto. The
+        # composer used to hold a disabled "coming soon" placeholder button here
+        # (key `attachph_btn`), and the CSS still named `.st-key-attachph`; when
+        # the placeholder was replaced by this popover the selector matched
+        # nothing and the attach control silently lost its styling. Naming the
+        # key restores the hook without restoring the placeholder.
+        with st.popover("", key="attachph",
+                        icon=":material/attach_file:",
+                        help="Attach a file to read (pdf, docx, pptx, xlsx, csv, "
+                             "images, audio, zip)"):
+            st.caption("Files are read into this session's corpus and become "
+                       "searchable. Nothing is sent anywhere except an image's "
+                       "caption, when the vision model is available.")
+            uploaded = st.file_uploader(
+                "Attach a file",
+                accept_multiple_files=True,
+                key="attach_uploader",
+                label_visibility="collapsed",
             )
+            if uploaded:
+                if st.button("Read these", key="attach_send",
+                             icon=":material/library_add:"):
+                    for f in uploaded:
+                        try:
+                            target = save_upload(f.name, f.getvalue())
+                        except OSError as exc:
+                            st.error(f"{f.name}: could not be saved ({exc})")
+                            continue
+                        send_upload(target, f.name)
+                        ss.setdefault("attached", []).append(f.name)
+                    st.rerun()
+            attached = ss.get("attached") or []
+            if attached:
+                st.caption("Attached: " + ", ".join(attached[-6:]))
 
     with c_mic:
         mic_button()

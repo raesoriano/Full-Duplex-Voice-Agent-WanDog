@@ -26,8 +26,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+# This proves a key reaches a spawned server, and the server it uses is the NET
+# one (get_weather lives there). Since ME4 made `docs` the default mode and
+# docs mode does not spawn the net server at all, this file failed with
+# "no ToolsNetMCPServer found" -- a correct behaviour reported as a missing
+# key. Pin the mode to hybrid so the net server exists, and say so plainly if
+# the mode is overridden somewhere else.
+os.environ["WANDOG_MODE"] = "hybrid"
+
 import config
 import mcp_bridge
+
+assert config.MODE == config.MODE_HYBRID, (
+    f"WANDOG_MODE was ignored (got {config.MODE!r}); the net server this test "
+    "needs is not spawned outside hybrid/open mode")
 
 
 async def run() -> int:

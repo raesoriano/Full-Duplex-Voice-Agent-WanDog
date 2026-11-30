@@ -412,6 +412,91 @@ def _missing_path_hint(name: str, args: dict) -> Optional[str]:
     )
 
 
+# Query expansions for local_search. Each entry maps a term a person says to
+# terms the documents actually use. Applied to the QUERY only, so it cannot
+# alter what a document says, and a term absent from the corpus contributes
+# nothing to the score.
+#
+# Measured, 2026-11-30, on the ME4 sample corpus: "What tolerance and iteration
+# cap do the Bisection sheet's tables use" returned 0 for both "tolerance" and
+# "cap" -- the workbook writes "tol" and "max_iter" -- and the correct chunk
+# ranked 30th. With the expansion below it ranks 1st.
+LOCAL_SEARCH_EXPANSIONS = {
+    "tolerance": ("tol",),
+    "tol": ("tolerance",),
+    "iteration cap": ("max_iter", "max_iteration"),
+    "max iterations": ("max_iter",),
+    "iterations": ("iteration",),
+    "formula": ("f(x)",),
+    "equation": ("f(x)",),
+    "answer": ("final answer",),
+    "final answer": ("answer",),
+    "converge": ("converges", "converged", "exit_crit"),
+    "converges": ("converge", "converged", "exit_crit"),
+    "diverge": ("diverges", "diverged", "no"),
+    "diverges": ("diverge", "diverged", "no"),
+    "starting value": ("x_0",),
+    "initial guess": ("x_0",),
+    "initial value": ("x_0",),
+    "root": ("roots",),
+    "determinant": ("det",),
+    "inverse": ("inverse method",),
+    "matrices": ("matrix",),
+    "vectors": ("vector",),
+    "forces": ("force",),
+    "dimension": ("dimensions",),
+    "homework": ("seatwork", "assignment"),
+    "deadline": ("due", "deadline"),
+}
+
+
+def _expand_local_query(query: str) -> str:
+    """Append the document-side vocabulary for terms the query used.
+
+    Deterministic, bounded, and additive: the original query is always first,
+    so the model's own words still drive the ranking and an expansion can only
+    help a term that would otherwise score zero. At most EXPAND_MAX extra terms
+    are added, because a long expansion would dilute BM25's term weighting the
+    same way a long document does.
+    """
+    if not query:
+        return query
+    low = query.lower()
+    extra = []
+    for phrase, synonyms in LOCAL_SEARCH_EXPANSIONS.items():
+        if phrase not in low:
+            continue
+        for syn in synonyms:
+            if syn not in low and syn not in extra:
+                extra.append(syn)
+    if not extra:
+        return query
+    return query + " " + " ".join(extra[:EXPAND_MAX])
+
+
+EXPAND_MAX = 6
+
+
+def _shape_local_search_args(args: dict) -> dict:
+    """Expand a local_search query before it reaches the index.
+
+    Same idea as _shape_search_args: the model has the tool description in
+    front of it and still asks in its own vocabulary. Retrieval is lexical, so
+    the fix has to be lexical too, and it has to be here rather than in the
+    index -- the index must keep saying exactly what the documents say.
+    """
+    query = args.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return args
+    expanded = _expand_local_query(query)
+    if expanded == query:
+        return args
+    out = dict(args)
+    out["query"] = expanded
+    logger.debug("local_search query expanded: %r -> %r", query, expanded)
+    return out
+
+
 def _shape_github_args(args: dict) -> dict:
     """Qualify a bare repository name as ``owner/repo`` for the actions that
     need one.
@@ -1314,6 +1399,12 @@ class ToolBridgeProcessor(FrameProcessor):
         # Layer 2 switch: say a short line before a tool runs, so the user hears
         # something even while a slow tool is still working.
         self.announce = True
+        # ME4 §7: the passages retrieved during the CURRENT turn. The verifier
+        # compares the draft against what was actually retrieved, so the tool
+        # result has to be kept rather than allowed to decay. Reset per turn by
+        # the agent's turn-start hook; never shared across turns, or a figure
+        # from the previous answer would "verify" the next one.
+        self.passages = None
 
     async def _say(self, text: str) -> None:
         """Queue a fixed utterance to be spoken, without going through the LLM.
@@ -1411,6 +1502,12 @@ class ToolBridgeProcessor(FrameProcessor):
             # sends a bare name for all four, and every delete then 404s.
             if name == "github_repo":
                 call_args = _shape_github_args(call_args)
+            # Retrieval is lexical, and the corpus writes "tol", "max_iter",
+            # "x_0". A question phrased in ordinary words shares no term with
+            # the passage and scores zero, so the query is expanded here rather
+            # than the documents being rewritten.
+            if name in ("local_search", "search_document"):
+                call_args = _shape_local_search_args(call_args)
             # A pathless write_file is a truncated reply, not a forgotten
             # argument. Answer with the real cause so the retry differs.
             path_hint = _missing_path_hint(name, call_args)
@@ -1475,6 +1572,15 @@ class ToolBridgeProcessor(FrameProcessor):
                 text = f"[tool error] {name}: {e}"
 
             full = text if isinstance(text, str) else str(text)
+            # ME4 §7: keep what this tool RETRIEVED, so verify.py has something
+            # to check the spoken answer against. Only the retrieval tools
+            # contribute; a bash listing or a weather report is not evidence
+            # about a document claim.
+            if self.passages is not None and name in _RETRIEVAL_TOOLS:
+                try:
+                    self.passages.add(full)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("passage collection failed for {}: {}", name, e)
             # News only: order newest-first and label the age, BEFORE the cap.
             # The cap keeps a prefix, so the prefix has to be the newest item;
             # ddgs' relevance order puts old stories first (measured: 17, 12,
@@ -1613,6 +1719,15 @@ class ToolBridgeProcessor(FrameProcessor):
 
         Only ``search`` is retried. It is read-only, so a second attempt cannot
         run a command twice -- a retried ``bash`` or ``write_file`` could.
+
+        There are TWO budgets here and they are independent, which is what the
+        first version got wrong. ``return text`` sat inside the retry loop, so a
+        search that succeeded on its first attempt never reached
+        ``_refresh_stale_news`` below -- and when the loop did fall through, the
+        last attempt had already failed, which is the one case the refresh skips.
+        The freshness work was therefore unreachable in both directions. The
+        failure retry now falls through to the freshness refresh instead of
+        returning past it.
         """
         text = await self.guard.handle(name, call_args, server, server.call_tool)
         if name != "search":
@@ -1621,7 +1736,7 @@ class ToolBridgeProcessor(FrameProcessor):
         attempts = max(1, config.MCP_SEARCH_RETRIES)
         for attempt in range(1, attempts):
             if not _search_failed(text):
-                return text
+                break
             logger.info("Search failed ({}), retry {}/{}",
                         str(text)[:120], attempt, attempts - 1)
             await asyncio.sleep(config.MCP_SEARCH_RETRY_DELAY * attempt)
@@ -1630,8 +1745,9 @@ class ToolBridgeProcessor(FrameProcessor):
 
         # A page that came back successfully can still be days stale, because
         # ddgs orders by relevance and varies its draw. Only news is re-asked;
-        # a general web result has no date to judge.
-        if call_args.get("type") == "news":
+        # a general web result has no date to judge. A search that is still
+        # failing is left alone -- there is no page to judge.
+        if call_args.get("type") == "news" and not _search_failed(text):
             text = await self._refresh_stale_news(text, name, call_args, server)
         return text
 
@@ -1643,6 +1759,16 @@ class ToolBridgeProcessor(FrameProcessor):
 # ---------------------------------------------------------------------------
 # Convenience: build the bridge from config
 # ---------------------------------------------------------------------------
+# Tools whose result is EVIDENCE about a document, so it is kept for the
+# verifier (ME4 §7). A bash listing or a weather report is not: the claim
+# being checked is about what the documents say.
+_RETRIEVAL_TOOLS = frozenset({
+    "local_search", "search_document", "read_file", "index_documents",
+    "result_read", "result_grep", "extract_tables", "grep", "find_files",
+    "search_directory", "get_document_context",
+})
+
+
 def build_bridge(guard: Optional[Guard] = None) -> Optional[ToolBridgeProcessor]:
     """Construct the bridge from config.MCP_SERVERS, or None when tools are
     disabled or the OnIt interpreter is missing (WanDog still runs, just

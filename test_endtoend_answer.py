@@ -14,6 +14,7 @@ Run:  .venv/bin/python test_endtoend_answer.py [/tmp/q_math.wav]
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 import wave
@@ -130,21 +131,66 @@ async def main() -> int:
                 )
             )
             await asyncio.sleep(0.02)
-        await asyncio.sleep(TAIL_SECS)
-        await task.queue_frame(EndFrame())
+        # Deliberately NO EndFrame here.
+        #
+        # Pushing EndFrame is what made this test hang rather than fail. The
+        # worker answers it with _wait_for_pipeline_end(EndFrame), which waits
+        # on an event that is only set when the frame reaches the sink -- and
+        # unlike CancelFrame, EndFrame gets no timeout at all. Measured: the
+        # reply was spoken at 20:29:07, EndFrame was pushed, and the process sat
+        # in that wait until pytest's 280 s timeout killed it. The suite that
+        # asks "does the agent answer?" was reporting TimeoutExpired for a turn
+        # that had answered correctly.
+        #
+        # So the test drives the turn and grades the event bus, then leaves the
+        # way the other live tests in this repo leave: hard. That is not a
+        # workaround for a test-only problem -- `os._exit` after the assertions
+        # is what test_tool_secrets_live.py does for the same reason (child MCP
+        # processes keep non-daemon pipes open). What is test-only is the
+        # decision not to depend on a graceful pipeline shutdown to learn
+        # whether a reply came back.
 
     async def guard():
         await asyncio.sleep(120)
-        await task.queue_frame(EndFrame())
 
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(runner.run(auto_end=False), feed(), guard()), timeout=140
-        )
-    except (asyncio.TimeoutError, asyncio.CancelledError):
-        pass
-    finally:
-        await runner.cancel()
+    # Run the three coroutines as tasks and WAIT on them with a deadline,
+    # rather than `wait_for(gather(...))`.
+    #
+    # The difference is the whole bug. `wait_for` responds to its deadline by
+    # CANCELLING the thing it wraps, and this runner cannot be cancelled
+    # promptly: PipelineWorker._cancel_spawned_workers waits for the worker to
+    # finish, the worker is inside _wait_for_pipeline_end, and that await has no
+    # timeout for EndFrame (only CancelFrame gets one). So the cancellation is
+    # delivered, ignored, and wait_for never returns -- the deadline it was
+    # given is not a deadline at all.
+    #
+    # Measured: reply spoken at 20:29:07, gather deadline 140 s, process still
+    # running at 280 s when pytest killed it. asyncio.wait() returns at its
+    # timeout regardless of what the tasks do, which is what a test needs: the
+    # turn is over, the events are recorded, and how the runner tears down is
+    # not the question being asked.
+    tasks = [asyncio.ensure_future(c) for c in
+             (runner.run(auto_end=False), feed(), guard())]
+
+    # Return as soon as the turn is answered, not at the deadline. The reply
+    # for a 1.7 s clip lands ~20 s in (ASR model load + the turn itself), so
+    # waiting the full 140 s spends two minutes proving nothing -- and the
+    # deadline is only there to bound a turn that never answers at all.
+    deadline = time.monotonic() + 140
+    while time.monotonic() < deadline:
+        if any(kind == "bot_text" for _t, kind, _txt in rec.events):
+            break
+        await asyncio.sleep(0.5)
+    pending = [t for t in tasks if not t.done()]
+
+    # The turn is graded from the event bus below. Anything still running is
+    # abandoned on purpose -- see the note above and the hard exit at the end.
+    # It is always non-empty in practice: `guard` is a 120 s sleep, and the
+    # pipeline task only finishes when the runner is torn down, which is the
+    # thing this test deliberately does not wait for.
+    if pending:
+        print(f"\nNOTE: {len(pending)} pipeline task(s) still running when the "
+              "turn was answered; graded from the event bus.", flush=True)
 
     print("\n--- event bus ---")
     for t, kind, text in rec.events:
@@ -177,5 +223,43 @@ async def main() -> int:
     return 0 if ok else 1
 
 
+def _run_and_leave() -> None:
+    """Run main(), print the verdict, then exit hard with its code.
+
+    The hard exit is deliberate and is what the other live suites here do
+    (test_tool_secrets_live.py): a pipeline worker abandoned at the deadline
+    above can hold the interpreter open -- asyncio.run() drains the loop on the
+    way out, and that drain is where the un-cancellable EndFrame wait gets a
+    second chance to block. The verdict is already printed by then, so waiting
+    for a tidy shutdown buys nothing and can cost the whole run.
+
+    Exit 2 keeps its meaning: main() returns it for "no LLM key", and the
+    runner script reads 2 as SKIP rather than FAIL.
+    """
+    code = 1
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        # run_until_complete, NOT asyncio.run. asyncio.run finishes by
+        # cancelling every task still pending and AWAITING each one -- and the
+        # pipeline task is exactly the one that cannot be cancelled promptly
+        # (see the note on the run block above). So asyncio.run() blocks in its
+        # own cleanup, after the verdict was already printed, and the hard exit
+        # in the finally never gets a chance. Measured: the NOTE printed at
+        # 21:00:29 and the process was still alive when the 280 s timeout fired.
+        #
+        # run_until_complete returns the moment main() does, leaving the
+        # pending task pending, which is what we want: the turn is over and
+        # graded, and the pipeline's shutdown is not part of the question.
+        code = loop.run_until_complete(main())
+    except BaseException as exc:  # noqa: BLE001
+        print(f"unexpected failure: {type(exc).__name__}: {exc}")
+        code = 1
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    _run_and_leave()

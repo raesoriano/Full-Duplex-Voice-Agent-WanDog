@@ -56,6 +56,20 @@ async def main() -> int:
             print(f"  only in source : {sorted(from_src - EXPECTED)}")
             print(f"  only in expected: {sorted(EXPECTED - from_src)}")
 
+    # ME4 §5 made `docs` the DEFAULT mode, and docs mode deliberately does not
+    # spawn the net server -- so `search` and `get_weather` do not exist in that
+    # process. That is the feature working, not parity breaking. Parity is a
+    # property of the FULL toolset, so it is checked in `open` mode, which is
+    # the mode that asks for every server.
+    saved_mode = config.MODE
+    saved_servers = config.MCP_SERVERS
+    config.MODE = config.MODE_OPEN
+    config.MCP_SERVERS = [
+        {"name": "ToolsLocalMCPServer", "module": "tasks.tools", "profile": "local"},
+        {"name": "ToolsNetMCPServer", "module": "tasks.tools", "profile": "net"},
+    ]
+    print(f"mode for this check: {config.MODE} (docs mode removes the net "
+          f"server by design; parity is about the full set)")
     bridge = mcp_bridge.build_bridge(guard=mcp_bridge.Guard(timeout=5))
     if bridge is None:
         print("FAIL: the bridge did not build (tools disabled or OnIt missing)")
@@ -66,6 +80,8 @@ async def main() -> int:
         actual = {t.__name__ for t in bridge.tools}
     finally:
         await bridge.close()
+        config.MODE = saved_mode
+        config.MCP_SERVERS = saved_servers
 
     print(f"WanDog bridge exposes {len(actual)} tools")
     print("  " + ", ".join(sorted(actual)))

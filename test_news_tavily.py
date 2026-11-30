@@ -70,16 +70,28 @@ def test_tavily_date_parses() -> bool:
 # ---------------------------------------------------------------------------
 # 2. A Tavily-shaped payload sorts newest-first and gets age labels
 # ---------------------------------------------------------------------------
+def _days_ago(n: int) -> str:
+    """An RFC-2822 stamp n days before today, in the shape Tavily sends.
+
+    The dates here used to be literal ("Tue, 17 Nov 2026 ..."). That made the
+    group a clock: it passed on 17 November and failed on every later day, with
+    "age label present on the newest [13 days ago]" -- a correct age label
+    reported as a bug. Age is relative, so the fixture has to be.
+    """
+    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=n)
+    return when.strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+
 def _tavily_payload() -> str:
     return json.dumps([
         {"title": "old", "snippet": "b",
-         "date": "Mon, 10 Nov 2026 01:00:00 GMT", "source": "x",
+         "date": _days_ago(7), "source": "x",
          "url": "https://example.com/old"},
         {"title": "today", "snippet": "b",
-         "date": "Tue, 17 Nov 2026 05:00:00 GMT", "source": "y",
+         "date": _days_ago(0), "source": "y",
          "url": "https://example.com/today"},
         {"title": "yesterday", "snippet": "b",
-         "date": "Mon, 16 Nov 2026 22:00:00 GMT", "source": "z",
+         "date": _days_ago(1), "source": "z",
          "url": "https://example.com/y"},
     ])
 
@@ -106,7 +118,13 @@ def test_tavily_dates_survive_the_cap() -> bool:
     model = mcp_bridge._cap_for_model(out, config.MCP_MODEL_RESULT_CHARS,
                                       query="election results")
     ok = check("the model is handed the today story", "today" in model)
-    ok &= check("the date travels with it", "17 Nov 2026" in model)
+    # The date must travel with the story. Asserting the literal "17 Nov 2026"
+    # tied this to one calendar day; the point is that the newest row keeps a
+    # readable date at all, so the fixture's own stamp is what is checked.
+    newest = json.loads(_tavily_payload())[1]["date"]
+    day = mcp_bridge._parse_news_date(newest)
+    ok &= check("the date travels with it", day.strftime("%d %b %Y") in model,
+                day.strftime("%d %b %Y"))
     return ok
 
 

@@ -1,0 +1,89 @@
+name: offline-tests
+
+# ME4 §8: the acceptance line is `pytest -m "not hardware"` green on a clean
+# laptop. This is that job.
+#
+# What it deliberately does NOT do:
+#   * No Pi, no audio device, no mic. Every hardware suite is marked
+#     `hardware` and conftest.py skips it when no device is present, so the
+#     job is honest about what it did not run.
+#   * No live model calls. Those suites are marked `network` and excluded.
+#   * No ASR/TTS model downloads. The 321 MB zipformer and the Piper voices are
+#     not needed to test ingestion, retrieval, the verifier or the router.
+#
+# Why `pip install -r requirements.txt` is not the whole story: several parsers
+# (pypdf, python-pptx, python-docx, openpyxl, xlrd) are optional at import time
+# -- ingest.py degrades to a refusal when one is missing. Installing them here
+# means the format matrix is actually exercised rather than skipped.
+
+on:
+  push:
+    branches: [main, ME4]
+  pull_request:
+    branches: [main, ME4]
+  workflow_dispatch:
+
+jobs:
+  offline:
+    name: offline suite (no device, no network)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false      # fd-benchmark is a benchmark, not a test dep
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install the parser libraries the format matrix needs
+        run: |
+          python -m pip install --upgrade pip
+          # The subset of requirements.txt that is pure-Python and needed by
+          # test_ingest / test_retrieval. The voice stack (pipecat, sherpa-onnx,
+          # faster-whisper, pyaudio) is intentionally absent: it is what makes
+          # this job need a Pi.
+          pip install \
+            pytest \
+            pypdf==7.2.0 \
+            pymupdf==2.2 \
+            python-docx==1.2.0 \
+            python-pptx==1.0.2 \
+            openpyxl==3.1.5 \
+            xlrd==2.0.2 \
+            xlsxwriter==3.3.5 \
+            py7zr==1.1.4 \
+            rarfile==4.5 \
+            pytesseract==0.3.13 \
+            pyyaml>=6.0
+
+      - name: Run the offline suite
+        run: python -m pytest -m "not hardware and not network" -q
+
+      - name: Run the ME4 sample questions against the sample corpus
+        # The sample corpus is 5 MB of real lecture files, so it lives in the
+        # repo rather than in a fixture. Without it this step skips itself
+        # (run_qa.py says so and exits 0).
+        run: |
+          if [ -f me4_sample_data.zip ]; then
+            python -c "import zipfile; zipfile.ZipFile('me4_sample_data.zip').extractall('.')"
+          fi
+          if [ -d me4_sample_data ]; then
+            python me4_qa/run_qa.py --rebuild || exit 1
+          else
+            echo "no sample corpus in this checkout; skipping"
+          fi
+
+      - name: Upload the QA report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: me4-qa-report
+          path: |
+            me4_qa/*.json
+            me4_qa/*.txt
+          if-no-files-found: ignore

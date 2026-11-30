@@ -225,10 +225,25 @@ async def test_news_autodetect_reaches_server() -> bool:
 # 3. The retry
 # ---------------------------------------------------------------------------
 async def test_search_retry() -> bool:
+    """The retry budget, isolated from the freshness budget.
+
+    These are two separate budgets and they used to be measured as one. The
+    retry (MCP_SEARCH_RETRIES) recovers a search that came back as
+    ``{"error": ...}``; the freshness refresh (MCP_NEWS_REFRESH_RETRIES) then
+    re-asks when the page it recovered is stale. Both call the same server, so
+    a stale fixture made this group count five calls and fail at three -- a
+    correct fix reported as a regression. Refresh is pinned off here; group 6b
+    pins it on.
+    """
     print("\n6. a failed search is retried and recovers")
     fail = json.dumps({"error": "Search failed: No results found."})
-    server = FakeServer([fail, fail, news_payload()])
-    out = await run_tool(server, query="latest news", type="news")
+    saved_refresh = config.MCP_NEWS_REFRESH_RETRIES
+    config.MCP_NEWS_REFRESH_RETRIES = 0
+    try:
+        server = FakeServer([fail, fail, news_payload()])
+        out = await run_tool(server, query="latest news", type="news")
+    finally:
+        config.MCP_NEWS_REFRESH_RETRIES = saved_refresh
     ok = check(f"3 attempts, recovered on the third ({len(server.calls)} calls)",
                len(server.calls) == 3 and '"error"' not in out[:40])
     ok &= check("the model got dated results",
@@ -252,6 +267,38 @@ async def test_search_retry() -> bool:
                                   arguments={}, result_callback=cb), command="ls")
     ok &= check("bash called exactly once", len(server.calls) == 1,
                 f"{len(server.calls)} calls")
+    return ok
+
+
+async def test_stale_news_is_refreshed() -> bool:
+    """The other budget: a stale news page is re-asked, and the best page wins.
+
+    Separate group because it is a separate decision. A search that SUCCEEDS
+    can still be days old -- ddgs orders by relevance and varies its draw --
+    so _refresh_stale_news spends up to MCP_NEWS_REFRESH_RETRIES extra calls
+    looking for a fresher page, and keeps the newest one it saw rather than
+    the last one it saw. A retry can therefore only improve the answer.
+    """
+    print("\n6b. a stale news page is re-asked, and the newest page is kept")
+    stale = news_payload()          # November dates: stale by construction
+    fresh = json.dumps([
+        {"title": "today", "snippet": "s", "date": "November 30, 2026",
+         "source": "example.com", "url": "https://example.com/today"},
+    ])
+    saved_refresh = config.MCP_NEWS_REFRESH_RETRIES
+    saved_delay = config.MCP_NEWS_REFRESH_DELAY
+    config.MCP_NEWS_REFRESH_RETRIES = 2
+    config.MCP_NEWS_REFRESH_DELAY = 0.0
+    try:
+        server = FakeServer([stale, fresh])
+        out = await run_tool(server, query="latest news", type="news")
+    finally:
+        config.MCP_NEWS_REFRESH_RETRIES = saved_refresh
+        config.MCP_NEWS_REFRESH_DELAY = saved_delay
+    ok = check(f"the stale page cost one extra call ({len(server.calls)} calls)",
+               len(server.calls) == 2, f"{len(server.calls)} calls")
+    ok &= check("the fresher page is the one handed to the model",
+                '"today"' in out, out[:80])
     return ok
 
 
@@ -404,6 +451,7 @@ async def main() -> int:
         test_news_autodetect(),
         await test_news_autodetect_reaches_server(),
         await test_search_retry(),
+        await test_stale_news_is_refreshed(),
         test_prompt_has_date(),
         test_cap_default(),
         test_web_never_empty(),

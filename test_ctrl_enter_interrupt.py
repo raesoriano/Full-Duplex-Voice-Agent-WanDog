@@ -85,6 +85,32 @@ def cleanup_files() -> None:
             pass
 
 
+def agent_is_running() -> bool:
+    """Is the AGENT up, not just the dashboard?
+
+    This matters more than it looks. Ctrl+Enter's only visible effect is a
+    control file (``.stop.json`` / ``.typed.json``) and the log line the AGENT
+    writes when it consumes one. With no agent there is no consumer, so both
+    actions produce nothing, and this test reported "the shortcut is dead
+    exactly when a turn is running" -- a confident, specific, completely wrong
+    diagnosis of a missing precondition. The dashboard alone on :8501 was enough
+    to pass the old check, and the old check was ``chromium`` only.
+
+    A process scan, because there is no PID file to read: the agent is normally
+    started by hand from a shell.
+    """
+    import glob
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(path, "rb") as fh:
+                cmd = fh.read().decode("utf-8", "replace").replace("\x00", " ")
+        except OSError:
+            continue
+        if "agent.py" in cmd and "--help" not in cmd:
+            return True
+    return False
+
+
 async def press_ctrl_enter(busy: bool, wait_kind: str) -> dict:
     """Load the page in the given state, press Ctrl+Enter, wait for `wait_kind`."""
     import websockets
@@ -167,6 +193,19 @@ async def press_ctrl_enter(busy: bool, wait_kind: str) -> dict:
 async def main() -> int:
     if not Path("/usr/bin/chromium").exists():
         print("SKIP: chromium not installed")
+        return 2
+
+    # Both preconditions, and both as SKIP (exit 2), not FAIL. A test that
+    # cannot run must say so; it must not fail for a reason that is not a bug.
+    try:
+        urllib.request.urlopen(URL, timeout=3)
+    except Exception:
+        print(f"SKIP: no dashboard at {URL} (streamlit run dashboard.py)")
+        return 2
+    if not agent_is_running():
+        print("SKIP: the agent (agent.py) is not running. Ctrl+Enter writes a "
+              "control file that the AGENT consumes and logs; with no consumer "
+              "both actions look dead and this test would blame the shortcut.")
         return 2
 
     backup = LOG.read_text() if LOG.exists() else None

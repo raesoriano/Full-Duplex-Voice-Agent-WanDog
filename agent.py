@@ -15,10 +15,136 @@ Run:
 
 from __future__ import annotations
 
+import os
+import sys
+
+# ---------------------------------------------------------------------------
+# Early command line -- parsed BEFORE the heavy imports below, on purpose
+# ---------------------------------------------------------------------------
+# Two of the flags cannot be handled anywhere else:
+#
+#   doctor      exists to report a broken install. The audio stack is a
+#               plausible thing to be broken, and `import pyaudio` raises
+#               ImportError outright when PortAudio is missing. Parse the
+#               command line after that import and doctor dies with the exact
+#               traceback it was written to explain. So the subcommand is
+#               served here, above the Pipecat imports, and never touches them.
+#
+#   --mode      config.py reads WANDOG_MODE at import time to decide which MCP
+#               servers exist. A flag applied after `import config` would be
+#               read too late and silently do nothing -- the failure mode
+#               ME4plan.md §8 calls "a silent no-op".
+#
+# Everything else (the voice agent itself) is unchanged and still runs from
+# main() at the bottom of the file.
+_ARGS = None
+
+
+class _Args:
+    """The parsed command line, with the defaults the module needs."""
+
+    def __init__(self) -> None:
+        self.command: str | None = None
+        self.ingest_dir: str | None = None
+        self.mode: str | None = None
+        self.no_caption: bool = False
+        self.tools: bool = False
+
+
+def _early_cli(argv: list[str] | None = None) -> _Args:
+    """Parse argv, apply the flags that must land before `import config`.
+
+    Runs ``doctor`` and exits when that subcommand is given. When the module is
+    imported rather than run (every test in this repo does ``import agent``),
+    it is called with an empty argv so a test's own arguments -- several pass
+    wav paths -- are never mistaken for ours.
+    """
+    args = _Args()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        return args
+
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="agent.py",
+        description="WanDog -- full-duplex voice agent.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="examples:\n"
+               "  agent.py                                 run the voice agent\n"
+               "  agent.py doctor                          what can this machine parse\n"
+               "  agent.py doctor --tools                  ...and count the MCP tools\n"
+               "  agent.py --mode docs --ingest-dir DIR    documents session, no web tools\n"
+               "  agent.py --mode open                     ME3 behaviour, web only\n",
+    )
+    parser.add_argument("command", nargs="?", default=None,
+                        choices=["run", "doctor"],
+                        help="'doctor' prints a capability report and exits")
+    parser.add_argument("--mode", default=None,
+                        choices=["docs", "hybrid", "open"],
+                        help="docs = the session corpus only (default); "
+                             "hybrid = documents then web, labelled; "
+                             "open = ME3 behaviour, web only")
+    parser.add_argument("--ingest-dir", dest="ingest_dir", default=None,
+                        metavar="DIR",
+                        help="folder (or one file, or an archive) to ingest "
+                             "into this session's corpus before listening")
+    parser.add_argument("--no-caption", dest="no_caption", action="store_true",
+                        help="--ingest-dir: skip the vision caption pass "
+                             "(OCR only). Faster, and free.")
+    parser.add_argument("--tools", action="store_true",
+                        help="doctor only: spawn the MCP servers to count tools")
+    ns = parser.parse_args(argv)
+
+    args.command = ns.command
+    args.mode = ns.mode
+    args.ingest_dir = ns.ingest_dir
+    args.no_caption = ns.no_caption
+    args.tools = ns.tools
+
+    # --mode must reach config.py's import-time read. This happens BEFORE the
+    # doctor branch below, so `agent.py --mode docs doctor` reports the mode it
+    # would actually run in -- a report that describes a different mode than the
+    # one on the command line is worse than no report.
+    if args.mode:
+        os.environ["WANDOG_MODE"] = args.mode
+
+    # --ingest-dir is handed to ingest.py in run(), not here. Doing it at import
+    # time would make every `import agent` in the test suite ingest a folder --
+    # and it would run before the session folder exists, which is where the
+    # corpus has to land (§4.0). It is recorded here and acted on there.
+    if args.ingest_dir:
+        from pathlib import Path as _Path
+
+        p = _Path(args.ingest_dir).expanduser().resolve()
+        if not p.exists():
+            print(f"agent.py: --ingest-dir {p} does not exist", file=sys.stderr)
+            raise SystemExit(2)
+        os.environ["WANDOG_INGEST_DIR"] = str(p)
+
+    if ns.command == "doctor":
+        # `doctor.py` sits next to this file. Running `python agent.py` puts the
+        # script's directory on sys.path already, but agent.py is also imported
+        # and executed by other means (runpy, a wrapper script), where it is
+        # not. doctor exists to diagnose a broken install, so it must not be
+        # the thing that breaks.
+        _here = str(__import__("pathlib").Path(__file__).resolve().parent)
+        if _here not in sys.path:
+            sys.path.insert(0, _here)
+        import doctor  # noqa: PLC0415 -- deliberately after the parse
+        raise SystemExit(doctor.main(["--tools"] if args.tools else []))
+
+    return args
+
+
+if __name__ == "__main__":
+    _ARGS = _early_cli()
+else:
+    _ARGS = _early_cli([])
+
 import asyncio
 import logging
 import re
-import sys
 from pathlib import Path
 
 import pyaudio
@@ -27,7 +153,10 @@ from loguru import logger
 import json
 
 import config
+import ingest_worker
+import llm
 import mcp_bridge
+import modes
 from resample import AudioResampleProcessor
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
@@ -245,11 +374,18 @@ class DashboardControlWatcher(FrameProcessor):
 
     def __init__(self, typed_path: str, stop_path: str, bus=None,
                  poll_secs: float = 0.2, clear_path: str | None = None,
-                 **kwargs):
+                 upload_path: str | None = None,
+                 ingest_worker=None, **kwargs):
         super().__init__(**kwargs)
         self._typed_path = Path(typed_path)
         self._stop_path = Path(stop_path)
         self._clear_path = Path(clear_path) if clear_path else None
+        # ME4 §6: the dashboard's "attach a file" control. A path, not bytes:
+        # the dashboard writes the file into the session's uploads/ first, then
+        # tells the agent its path, because a frame payload is not a place to
+        # put a 20 MB PDF.
+        self._upload_path = Path(upload_path) if upload_path else None
+        self._ingest = ingest_worker
         self._bus = bus
         self._poll = poll_secs
         self._task: asyncio.Task | None = None
@@ -258,6 +394,7 @@ class DashboardControlWatcher(FrameProcessor):
         self._last_typed_id = None
         self._last_stop_id = None
         self._last_clear_id = None
+        self._last_upload_id = None
 
     # -- file plumbing -----------------------------------------------------
 
@@ -347,6 +484,49 @@ class DashboardControlWatcher(FrameProcessor):
         if self._bus is not None:
             await self._bus.emit("cleared")
 
+    async def _handle_upload(self, payload: dict) -> None:
+        """Queue an ingest for a file the dashboard already saved.
+
+        §6 point 1: enqueue, speak a fixed acknowledgement, never block. The
+        ingest itself happens on ``IngestWorker``'s thread, because pypdf on a
+        19-page deck or faster-whisper on an audio file would stall the audio
+        callback if it ran here -- and a stalled audio callback is audible.
+
+        The acknowledgement is FIXED TEXT, not a model turn. A model round-trip
+        would make the first thing the user hears be a two-second silence, and
+        the thing they need to hear is "it landed", which needs no model.
+        """
+        path = (payload.get("path") or "").strip()
+        if not path:
+            return
+        up_id = payload.get("id")
+        if up_id is not None and up_id == self._last_upload_id:
+            return
+        self._last_upload_id = up_id
+
+        label = (payload.get("name") or os.path.basename(path)).strip()
+        logger.info(" upload: {}", label)
+        if self._bus is not None:
+            await self._bus.emit("upload_received", file=label, path=path)
+
+        if self._ingest is None:
+            await self._say_upload("I cannot read files in this session.")
+            return
+
+        queued = self._ingest.submit(path, label=label)
+        await self._say_upload(
+            ingest_worker.ACK_UPLOAD if queued else
+            "I am still reading the last file. Give me a moment.")
+
+    async def _say_upload(self, text: str) -> None:
+        if self._bus is not None:
+            await self._bus.emit("ingest_ack", text=text)
+        from pipecat.frames.frames import TTSSpeakFrame
+        try:
+            await self.queue_frame(TTSSpeakFrame(text=text))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not speak ingest acknowledgement: %s", exc)
+
     async def _watch(self):
         while True:
             typed = self._take(self._typed_path)
@@ -359,6 +539,10 @@ class DashboardControlWatcher(FrameProcessor):
                 clear = self._take(self._clear_path)
                 if clear is not None:
                     await self._handle_clear(clear)
+            if self._upload_path is not None:
+                upload = self._take(self._upload_path)
+                if upload is not None:
+                    await self._handle_upload(upload)
             await asyncio.sleep(self._poll)
 
     # -- pipeline ----------------------------------------------------------
@@ -593,12 +777,17 @@ class ClockedLLMService(OpenAILLMService):
             self._base_system_instruction = updated
 
 
-def wire_transcript_events(user_agg, assistant_agg, bus) -> None:
+def wire_transcript_events(user_agg, assistant_agg, bus, *,
+                           passages=None, mode_state=None) -> None:
     """Record the user's words and the bot's reply on the event bus.
 
     These two texts exist only inside the aggregators (see ``WanDogLogger``),
     so we subscribe to the events they emit when a turn completes rather than
     trying to catch a frame that is never pushed downstream.
+
+    ME4 §7: the user-turn hook also RESETS the passage set, because the evidence
+    for one turn must never verify the next. The bot-turn hook runs the check
+    and, when it finds something, corrects by note.
     """
     if bus is None:
         return
@@ -608,6 +797,10 @@ def wire_transcript_events(user_agg, assistant_agg, bus) -> None:
         @user_agg.event_handler("on_user_turn_message_added")
         async def _on_user_turn_message_added(aggregator, message):
             text = (getattr(message, "content", "") or "").strip()
+            if passages is not None:
+                # A new turn: the previous turn's evidence is no longer this
+                # turn's evidence.
+                passages.reset()
             if text:
                 logger.info(" {}", text)
                 await bus.emit("user_text", text=text)
@@ -617,9 +810,52 @@ def wire_transcript_events(user_agg, assistant_agg, bus) -> None:
         @assistant_agg.event_handler("on_assistant_turn_stopped")
         async def _on_assistant_turn_stopped(aggregator, message):
             text = (getattr(message, "content", "") or "").strip()
-            if text:
-                logger.info(" {}", text)
-                await bus.emit("bot_text", text=text)
+            if not text:
+                return
+            logger.info(" {}", text)
+            await bus.emit("bot_text", text=text)
+            # The validated-answers pass (ME4 §7). It runs AFTER the text is on
+            # the bus because the spoken answer has already gone out -- this is
+            # a correction appended to the record and announced, not a
+            # re-generation. It never blocks the turn: the pipeline does not
+            # wait on this handler.
+            if passages is None or not len(passages):
+                return
+            try:
+                import verify
+                mode = mode_state.mode if mode_state is not None else config.MODE
+                task_text = _last_user_text(aggregator) or "the user's question"
+                result = verify.verify_answer(
+                    task=task_text, answer=text,
+                    passages=passages.passages, mode=mode)
+                await bus.emit("verify", **{
+                    k: result[k] for k in
+                    ("checked", "elapsed", "reason", "note", "locators")
+                })
+                if result["issues"]:
+                    await bus.emit("verify_correction", text=result["answer"])
+                    logger.warning(" fact-check corrected the answer: {}",
+                                   result["note"])
+            except Exception as exc:  # noqa: BLE001
+                # Fail open, always: a fact-checker must never break a turn.
+                logger.warning("fact-check failed open: {}: {}", type(exc).__name__, exc)
+                await bus.emit("verify", checked=False, reason=f"error: {exc}")
+
+
+def _last_user_text(aggregator) -> str:
+    """The most recent user message in the shared context, for the verdict
+    prompt. Best-effort: the prompt is better with it and still works without."""
+    try:
+        ctx = getattr(aggregator, "context", None)
+        messages = getattr(ctx, "messages", None) or []
+        for msg in reversed(messages):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    return content.strip()
+    except Exception:
+        pass
+    return ""
 
 
 def report_mic_gain() -> None:
@@ -712,14 +948,21 @@ def _audio_out_event(bus):
 
 
 def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None" = None,
-                   bus=None, transports=None):
+                   bus=None, transports=None, mode_state: "modes.ModeState | None" = None,
+                   ingest_worker_instance=None):
     """Construct the Pipecat pipeline.
 
     Returns (pipeline, task, input, output). When ``bridge`` is given, its
     tools are registered on the LLM context so the model can call OnIt's
     tools; the system prompt is extended to tell it so. ``bus`` is the event
     bus the logger records to (the dashboard's data source).
+
+    ``mode_state`` carries the session's mode and, crucially, the FULL tool
+    list -- so a filter applied for docs mode can be undone by a later switch
+    (modes.py explains the one-way door).
     """
+    if mode_state is None:
+        mode_state = modes.ModeState()
 
     # --- Audio transport (mic + speaker) -----------------------------------
     # ``transports`` lets a test inject a transport pair (see test_pipeline_asr.py)
@@ -817,6 +1060,15 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
                      + " " + config.CLOCK_GUARD).strip()
     if bridge is not None:
         system_prompt = (system_prompt + " " + config.TOOLS_SYSTEM_PROMPT).strip()
+    # §5/§6: the mode's instruction block. Enforcement is the tool filter below;
+    # this is how the model knows what to DO with the constraint once the web
+    # tools are gone -- cite the locator, refuse when the corpus is silent.
+    has_corpus = bool(config.MCP_DOCUMENTS_PATH and os.path.isdir(config.MCP_DOCUMENTS_PATH))
+    if not has_corpus and config.SESSION_WORK_DIR is not None:
+        has_corpus = os.path.isdir(str(config.SESSION_WORK_DIR / "uploads"))
+    mode_block = modes.prompt_block(mode_state.mode, has_corpus=has_corpus)
+    if mode_block:
+        system_prompt = (system_prompt + "\n\n" + mode_block).strip()
     llm_settings: dict = dict(
         model=config.LLM_MODEL,
         system_instruction=system_prompt,
@@ -824,13 +1076,27 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
         max_tokens=config.LLM_MAX_TOKENS,
     )
     if not config.LLM_THINKING:
-        # Thinking models (Qwen3.x) return empty `content` by default; their
-        # reasoning goes to a separate field. Disable it so the voice agent
-        # actually gets text to speak. vLLM-specific, so it rides in
-        # `extra` -> `extra_body`.
-        llm_settings["extra"] = {
-            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}
-        }
+        # Thinking models return empty `content` by default; their reasoning
+        # goes to a separate field. Disable it so the voice agent actually gets
+        # text to speak.
+        #
+        # ME4 §3.3: the knob that used to be here -- chat_template_kwargs --
+        # is a vLLM spelling and Ollama IGNORES it. Measured 2026-11-30
+        # against this endpoint: 60 chars of reasoning still produced, and on
+        # a non-streaming call with a tight cap the whole budget went to
+        # reasoning and `content` came back EMPTY, which on a voice turn is
+        # silence. That was a live defect, not a risk.
+        #
+        # `reasoning_effort: "none"` is the field Ollama honours: measured 0
+        # reasoning chunks and 1.16 s against 1.36 s. It rides in the request
+        # body directly (not extra_body -- that is an SDK passthrough for
+        # vLLM-only fields). chat_template_kwargs is kept beside it because it
+        # is harmless when ignored and would matter on a vLLM endpoint.
+        # See llm.thinking_fields(), which is the single definition.
+        # `llm` is the local LLM service further down; the module is `llm` too,
+        # so the module is referenced through `_llm` to keep the two apart.
+        import llm as _llm
+        llm_settings["extra"] = {"extra_body": _llm.thinking_fields(_llm.ROLE_VOICE)}
     llm = ClockedLLMService(
         api_key=api_key,
         base_url=config.LLM_BASE_URL,
@@ -950,7 +1216,22 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
     # have shadowed any refresh of the settings one.
     context_kwargs = {"messages": []}
     if bridge is not None and bridge.tools:
-        context_kwargs["tools"] = bridge.tools
+        # §5 of the plan: docs mode must not merely discourage the web, it must
+        # remove it. Dropping the 'net' server in config.py takes `search` and
+        # `get_weather` out of existence; these two live on the local server
+        # and reach the web anyway, so they are filtered here.
+        # `local_search` is untouched -- it is what docs mode is for.
+        #
+        # The filter runs against the FULL bridge list every time (modes.py
+        # keeps that list), because filtering the already-filtered list is a
+        # one-way door: once fetch_content is gone it can never come back.
+        mode_state.remember(bridge.tools)
+        tools = mode_state.tools(bridge.tools)
+        gone = modes.withheld(bridge.tools, mode_state.mode)
+        if gone:
+            logger.info("  Mode {}: withholding {} web tool(s): {}",
+                        mode_state.mode, len(gone), ", ".join(gone))
+        context_kwargs["tools"] = tools
     context = LLMContext(**context_kwargs)
     user_agg = LLMUserAggregator(context, params=user_params)
 
@@ -963,7 +1244,11 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
         params=LLMAssistantAggregatorParams(),
     )
     # Hook the transcript events before the pipeline runs so no turn is missed.
-    wire_transcript_events(user_agg, assistant_agg, bus)
+    # `passages` is the per-turn evidence the verifier checks against (§7); the
+    # bridge fills it, the user-turn hook resets it, the bot-turn hook uses it.
+    wire_transcript_events(user_agg, assistant_agg, bus,
+                           passages=getattr(bridge, "passages", None),
+                           mode_state=mode_state)
 
     # --- Pipeline ------------------------------------------------------------
     # mic -> resample -> MIC GATE -> ASR -> user agg (VAD + barge-in) -> LLM ->
@@ -1025,6 +1310,8 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
         bus=bus,
         poll_secs=config.DASHBOARD_CONTROL_POLL_SECS,
         clear_path=config.DASHBOARD_CLEAR_FILE,
+        upload_path=config.DASHBOARD_UPLOAD_FILE,
+        ingest_worker=ingest_worker_instance,
     ))
     stages.append(user_agg)
     stages.append(llm)
@@ -1075,14 +1362,53 @@ async def run() -> None:
     bridge = mcp_bridge.build_bridge(guard=guard)
     if bridge is not None:
         await bridge.discover()
+        # §7: the per-turn evidence collector. The bridge fills it as retrieval
+        # tools return; verify.py reads it at the end of the turn.
+        import verify
+        bridge.passages = verify.PassageSet()
+
+    # §9's --ingest-dir, and it runs BEFORE the pipeline starts listening: there
+    # is no voice turn to protect yet, and finishing before the first question
+    # beats racing it. §4.3's bulk path -- one command, not 40 attach clicks.
+    ingest_result = None
+    launch_dir = os.environ.get("WANDOG_INGEST_DIR")
+    if launch_dir:
+        import ingest_worker
+        logger.info("  ING: ingesting {} ...", launch_dir)
+        try:
+            ingest_result = ingest_worker.ingest_now(
+                launch_dir, caption=not _ARGS.no_caption)
+            logger.info("  ING: {} document(s), {} block(s), {} image(s) in {}s",
+                        ingest_result["documents"], ingest_result["blocks"],
+                        ingest_result["images"], ingest_result["elapsed"])
+            for bad in ingest_result["refused"][:5]:
+                logger.warning("  ING: refused {}: {}",
+                               bad.get("file"), "; ".join(bad.get("refusals") or []))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("  ING: --ingest-dir failed: {}: {}", type(exc).__name__, exc)
+
+    # §4.3/§6: the background ingest worker. One thread, a bounded queue, and
+    # progress on the bus -- so an upload never stalls the audio callback.
+    import ingest_worker as _iw
+    ingest_worker_instance = _iw.IngestWorker(
+        corpus_dir=_iw.corpus_dir_for_session(),
+        jail_dir=_iw.jail_dir_for_session(),
+        bus=bus,
+    )
+    ingest_worker_instance.start()
 
     pipeline, task, input_transport, output_transport = build_pipeline(
-        api_key, bridge, bus)
+        api_key, bridge, bus,
+        ingest_worker_instance=ingest_worker_instance)
 
     await bus.emit("session_start",
                    llm=config.LLM_MODEL, base_url=config.LLM_BASE_URL,
                    asr=describe_asr(),
-                   tools=len(bridge.tools) if bridge else 0)
+                   tools=len(bridge.tools) if bridge else 0,
+                   mode=config.MODE,
+                   ingest=({k: ingest_result[k] for k in
+                            ("documents", "blocks", "images", "elapsed")}
+                           if ingest_result else None))
 
     logger.info("WanDog starting")
     logger.info("  LLM : {} @ {}", config.LLM_MODEL, config.LLM_BASE_URL)

@@ -138,7 +138,17 @@ def test_stale_clock_is_replaced() -> bool:
     ok = check("the stale time is gone", stale_time not in after)
     ok &= check("exactly one clock remains",
                 len(re.findall(r"The current date and time here is", after)) == 1)
-    ok &= check("the prompt did not grow", len(after) == len(stale),
+    # "did not grow" has to mean what it says. The old assertion was
+    # `len(after) == len(stale)`, which only holds when today's date string is
+    # exactly as long as the one hardcoded above -- so it passed on a Wednesday
+    # and failed every other day ("Wednesday, 18 November 2026" is three
+    # characters longer than "Monday, 30 November 2026"). The property that
+    # actually matters is that the refresh REPLACES the clock rather than
+    # appending a second one, which is a growth check plus the one-clock check
+    # above. A few characters of slack covers a day-name length change without
+    # letting a duplicated block through.
+    ok &= check("the prompt did not grow by more than a date's worth",
+                len(after) <= len(stale) + 12,
                 f"{len(stale)} -> {len(after)}")
     ok &= check("the owner line survived", config.OWNER_PROMPT in after)
     return ok

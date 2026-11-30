@@ -23,6 +23,30 @@ import os
 import sys
 from pathlib import Path
 
+import session
+
+# ---------------------------------------------------------------------------
+# Session -- resolved FIRST, before any path below is derived
+# ---------------------------------------------------------------------------
+# One session is one folder, and the folder holds the event log. Resolving it
+# here, at import, is what lets every constant below follow from a single
+# variable: DASHBOARD_LOG becomes the session's events.jsonl, and the four
+# control files are derived from it, so the agent and the dashboard cannot
+# disagree about which session is live -- both read the same pointer file.
+#
+# This is also why the restart flag is read here rather than in agent.py's
+# main(): --restart-session decides WHICH session this process is, and that
+# question is answered before anything else. See session.py.
+#
+# No-op when WANDOG_DASHBOARD_LOG is already set, so a caller (and the tests
+# that pin it) can point the agent at a plain log with no session at all.
+#
+# ME4 (plan §2.2): MCP_DATA_PATH below follows the session, which is the
+# load-bearing half of this. See the comment on it.
+SESSION_DIR = session.activate()
+SESSION_ID = SESSION_DIR.name if SESSION_DIR is not None else ""
+SESSION_WORK_DIR = (SESSION_DIR / "work") if SESSION_DIR is not None else None
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
@@ -237,6 +261,74 @@ LLM_TEMPERATURE = float(os.environ.get("ONIT_LLM_TEMPERATURE", 0.7))
 LLM_MAX_TOKENS = int(os.environ.get("ONIT_LLM_MAX_TOKENS", 300))
 
 # ---------------------------------------------------------------------------
+# Model roles -- ME4 plan §3.1 and §3.6
+# ---------------------------------------------------------------------------
+# One endpoint, two models, four roles. §3.1 wanted deepseek as `voice`; §3.6
+# says decide that by the bench, not by reputation, and the measurement below
+# decided it the other way:
+#
+#   measured 2026-11-30, /v1/chat/completions, non-streaming, max_tokens=60,
+#   prompt "What is the capital of France?"
+#
+#     gemma4:31b-cloud            0.62 s   thinking off
+#     deepseek-v4.1-flash:cloud   1.36 s   thinking on
+#     deepseek + reasoning_effort=none    1.16 s   thinking off
+#
+# The bench's TTFT target is 1.50 s and gemma4 already meets it at 0.63 s mean
+# (§3.6). 1.16 s is inside the target but is nearly double, and a spoken turn
+# is the one place latency is felt. So the split §3.6 offers is the one taken:
+# **gemma4 for `voice`, deepseek for `verify` and `vision`**, where accuracy
+# matters and nobody is listening.
+#
+# `LLM_MODEL` keeps its meaning (the primary, the one that speaks) so an
+# existing deployment behaves exactly as before, and ONIT_LLM_MODEL still
+# overrides it. The other three roles default off it.
+#
+# Both `:cloud`-suffixed names and bare ids resolve on this endpoint (verified
+# against GET /v1/models, which lists only bare ids) -- the suffix is an alias.
+LLM_MODEL_FALLBACK = os.environ.get("ONIT_LLM_MODEL_FALLBACK", "deepseek-v4.1-flash:cloud")
+LLM_MODEL_VISION = os.environ.get("ONIT_LLM_MODEL_VISION", "deepseek-v4.1-flash:cloud")
+LLM_MODEL_VERIFY = os.environ.get("ONIT_LLM_MODEL_VERIFY", "deepseek-v4.1-flash:cloud")
+
+# Thinking, per role (§3.3). A thinking model puts its reasoning in a separate
+# field and the answer in `content`; on a non-streaming call with a tight cap
+# it can spend the whole budget reasoning and return EMPTY content, which on a
+# voice turn is silence. That is a live defect in `main`, and the fix is the
+# control, not the model:
+#
+#   measured 2026-11-30, deepseek-v4.1-flash:cloud, max_tokens=60
+#     chat_template_kwargs (what main sends today)  thinking 60 chars  IGNORED
+#     reasoning_effort: "none"                      thinking  0 chars  HONOURED
+#
+# `chat_template_kwargs` is a vLLM knob and this endpoint is Ollama. It is kept
+# only as a *second* field in llm.py for a future vLLM endpoint; the field that
+# does the work here is `reasoning_effort`.
+#
+# Per-role, because the same knob is not neutral: `reasoning_effort: "none"`
+# makes gemma4 SLOWER (1.32 s against 0.62 s untouched, measured above), so it
+# is applied to the roles that want thinking off and left off the ones that
+# want it on.
+LLM_THINKING = os.environ.get("ONIT_LLM_THINKING", "0") == "1"          # voice
+LLM_THINKING_VERIFY = os.environ.get("ONIT_LLM_THINKING_VERIFY", "1") == "1"
+LLM_THINKING_VISION = os.environ.get("ONIT_LLM_THINKING_VISION", "1") == "1"
+
+# Wall-clock ceiling for one verify verdict call (§7). Not a token cap: a
+# thinking model will happily reason for 20 s, and OnIt measured exactly that
+# (0.19 s with the switch honoured, 15-21 s without). A spoken pause is worse
+# than a written one, so this is tighter than OnIt's.
+VERIFY_DEADLINE_SECS = float(os.environ.get("WANDOG_VERIFY_DEADLINE", "6.0"))
+# Below this, a draft is not worth a verdict call. OnIt uses 80 chars; a voice
+# answer may legitimately be 40, so this is lower and the gate is on claim
+# density as well as length (verify.py).
+VERIFY_MIN_ANSWER_CHARS = int(os.environ.get("WANDOG_VERIFY_MIN_CHARS", "25"))
+
+# Circuit breaker for the fallback (§3.2). After this many consecutive
+# primary failures, route straight to the fallback for the cooldown, so a dead
+# model does not add a full timeout to every turn.
+LLM_FAILURE_THRESHOLD = int(os.environ.get("ONIT_LLM_FAILURE_THRESHOLD", "2"))
+LLM_FAILURE_COOLDOWN = float(os.environ.get("ONIT_LLM_FAILURE_COOLDOWN", "60"))
+
+# ---------------------------------------------------------------------------
 # The cap for a turn that calls a tool, which is NOT the cap for speech.
 # ---------------------------------------------------------------------------
 # LLM_MAX_TOKENS above is a SPEECH budget: one or two sentences, ~40 tokens.
@@ -293,11 +385,58 @@ ONIT_PYTHON = os.environ.get(
 # to <tmp>/onit/data; we pin the same value so a tool call can only read/write
 # inside it (read_file may also reach DOCUMENTS_PATH). Keep this a directory
 # WanDog is allowed to touch.
-MCP_DATA_PATH = os.environ.get(
-    "WANDOG_MCP_DATA_PATH", "/tmp/onit/data"
-)
+#
+# ME4 (plan §2.2): this now follows the SESSION, not /tmp. OnIt's local search
+# server refuses any injected `data_path` that is not inside its server-wide
+# DATA_PATH (`_session_base`), so a per-session folder only becomes a
+# per-session JAIL -- the thing §4.0's corpus needs -- when the two agree. On
+# /tmp/onit/data it is tmpfs: wiped on reboot, and every session shares one
+# index. Pointing it at the session's work/ gives one corpus per session, and
+# `local_search` finds it because WanDog injects `data_path` per call.
+#
+# WANDOG_MCP_DATA_PATH still wins, so a caller can pin a plain jail with no
+# session at all (the tests do).
+_default_data_path = (str(SESSION_WORK_DIR) if SESSION_WORK_DIR is not None
+                      else "/tmp/onit/data")
+MCP_DATA_PATH = os.environ.get("WANDOG_MCP_DATA_PATH", _default_data_path)
 # Extra read-only documents dir for read_file (OnIt's DOCUMENTS_PATH).
-MCP_DOCUMENTS_PATH = os.environ.get("WANDOG_MCP_DOCS_PATH", "")
+# ME4: the session's uploads/ is the default corpus, so `--ingest-dir` and an
+# upload both land somewhere `local_search` already looks.
+MCP_DOCUMENTS_PATH = os.environ.get(
+    "WANDOG_MCP_DOCS_PATH",
+    str(SESSION_WORK_DIR / "uploads") if SESSION_WORK_DIR is not None else "")
+
+# ---------------------------------------------------------------------------
+# Mode -- what a session is allowed to answer from (ME4 plan §5)
+# ---------------------------------------------------------------------------
+# 'docs'   : the session corpus only. Answer from the documents, cite the
+#            locator, refuse when the corpus is silent. **The default when a
+#            corpus exists**, which is the whole point of ME4.
+# 'hybrid' : documents first, web to fill the gaps, and the web part is
+#            LABELLED so the answer is auditable.
+# 'open'   : ME3 behaviour, unchanged -- no corpus, the web is fair game.
+#
+# Enforcement is in two places, because a prompt is not enforcement (modes.py
+# holds the second one, and is the single definition of all of this):
+#   1. the 'net' server is not spawned at all in docs mode, so `search` and
+#      `get_weather` do not exist in the process
+#   2. the tools that live on the 'local' server but still reach the web --
+#      `fetch_content` and `github_repo` -- are filtered out of the context
+# `local_search` survives both, which is what §4.0 needs.
+#
+# The mode is fixed at launch. --mode on the command line sets this before
+# anything reads it; WANDOG_MODE does the same from the environment.
+MODE = os.environ.get("WANDOG_MODE", "docs").strip().lower() or "docs"
+MODE_DOCS, MODE_HYBRID, MODE_OPEN = "docs", "hybrid", "open"
+MODES = (MODE_DOCS, MODE_HYBRID, MODE_OPEN)
+
+# Tools that live on the local server but reach the network anyway. They are
+# not in OnIt's NET_TOOLS (that set decides which *server* a tool runs on), so
+# dropping the net server does not remove them. Defined HERE and imported by
+# modes.py, so there is one list and not two that can drift. (It cannot be the
+# other way round: modes.py imports config, not the reverse.)
+WEB_TOOLS_ON_LOCAL_SERVER = frozenset({"fetch_content", "github_repo"})
+DOCS_MODE_DROPPED_TOOLS = WEB_TOOLS_ON_LOCAL_SERVER
 
 # Which OnIt servers to spawn. Each becomes a stdio subprocess of OnIt's
 # interpreter. 'local' = bash + file + local search; 'net' = web search +
@@ -306,6 +445,9 @@ MCP_SERVERS = [
     {"name": "ToolsLocalMCPServer", "module": "tasks.tools", "profile": "local"},
     {"name": "ToolsNetMCPServer", "module": "tasks.tools", "profile": "net"},
 ]
+if MODE == MODE_DOCS:
+    # Not "hidden from the model": never started.
+    MCP_SERVERS = [s for s in MCP_SERVERS if s.get("profile") != "net"]
 
 # Master switch for the tool bridge (off = WanDog just talks, no tools).
 MCP_TOOLS_ENABLED = os.environ.get("WANDOG_MCP_TOOLS", "1") != "0"
@@ -504,6 +646,14 @@ DASHBOARD_STOP_FILE = os.environ.get(
 DASHBOARD_CLEAR_FILE = os.environ.get(
     "WANDOG_DASHBOARD_CLEAR",
     str(Path(DASHBOARD_LOG).with_name(Path(DASHBOARD_LOG).name + ".clear.json")))
+
+# Attach a file (ME4 §6). The dashboard writes the file into the session's
+# uploads/ first and then writes {"id", "path", "name"} here, because a control
+# file is not a place to put 20 MB of PDF. The agent consumes it and hands the
+# path to the ingest worker.
+DASHBOARD_UPLOAD_FILE = os.environ.get(
+    "WANDOG_DASHBOARD_UPLOAD",
+    str(Path(DASHBOARD_LOG).with_name(Path(DASHBOARD_LOG).name + ".upload.json")))
 
 # The mic toggle. Unlike the two above this file is *state*, not an action: it
 # persists, and the agent reads it every poll rather than consuming it.
