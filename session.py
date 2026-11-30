@@ -457,6 +457,12 @@ def note_upload(sid: str, name: str, size: int) -> None:
     that inherits this one knows what it was given."""
     try:
         p = notes_path(sid)
+        # Create notes/ first. It is normally there -- session.activate() makes
+        # it -- but an append into a missing directory raises OSError, and the
+        # handler below swallows OSError on purpose. So a session that had not
+        # activated yet lost the record SILENTLY, which is the same failure
+        # shape as the bug this function was being wired up to fix.
+        p.parent.mkdir(parents=True, exist_ok=True)
         with p.open("a", encoding="utf-8") as f:
             f.write(f"- uploaded: {name} ({size} bytes)\n")
     except OSError:

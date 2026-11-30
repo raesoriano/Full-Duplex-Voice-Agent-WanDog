@@ -65,6 +65,7 @@ SUITES = (
     ("test_tool_result", "offline"),
     ("test_tool_parity", "offline"),
     ("test_tool_secrets", "offline"),
+    ("test_upload_fix", "offline"),
 )
 
 # Suites that need a device, a network, or a live endpoint. They stay out of the

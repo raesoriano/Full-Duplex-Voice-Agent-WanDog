@@ -655,6 +655,37 @@ DASHBOARD_UPLOAD_FILE = os.environ.get(
     "WANDOG_DASHBOARD_UPLOAD",
     str(Path(DASHBOARD_LOG).with_name(Path(DASHBOARD_LOG).name + ".upload.json")))
 
+# Does an uploaded file get the vision-caption pass? (ME4 upload fix)
+#
+# No, by default, and the default is the fix. Captioning runs one vision call
+# per extracted image against the same Ollama endpoint the conversation uses.
+# On the sample zip -- 12 documents, 33 images -- that is:
+#
+#     WANDOG_INGEST_CAPTION=0    11.2 s    128 blocks
+#     WANDOG_INGEST_CAPTION=1   277.6 s    156 blocks
+#
+# The person who uploaded the file is waiting in a conversation that is also
+# served by that endpoint, so 277 s alone becomes longer in practice. Meanwhile
+# nothing tells the model a file is pending, so it answers "I can't see that"
+# while the reader is still working -- which is exactly what happened in
+# session 2026-11-30T1730-bf6c.
+#
+# Set to 1 (or pass --caption-uploads) when the images are the point: a deck of
+# diagrams, a photographed worksheet. Budget minutes, not seconds.
+INGEST_CAPTION_UPLOADS = os.environ.get(
+    "WANDOG_INGEST_CAPTION", "0").strip().lower() in ("1", "true", "yes", "on")
+
+# How long after an ingest finishes the agent keeps being told about it.
+#
+# The complaint this closes is "I uploaded it, then it says it cannot see it."
+# Part of that was the 277 s; the rest is that once the file WAS indexed, the
+# model had no idea it had just arrived and kept answering from its earlier
+# conclusion. For this many seconds after a run completes, the next turn
+# carries a one-line note: the file is indexed, search it. The model then looks
+# instead of repeating itself.
+INGEST_NOTICE_RECENT_SECS = float(os.environ.get(
+    "WANDOG_INGEST_RECENT_SECS", "180"))
+
 # The mic toggle. Unlike the two above this file is *state*, not an action: it
 # persists, and the agent reads it every poll rather than consuming it.
 #

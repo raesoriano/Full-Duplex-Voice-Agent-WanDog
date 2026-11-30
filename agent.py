@@ -48,6 +48,7 @@ class _Args:
         self.ingest_dir: str | None = None
         self.mode: str | None = None
         self.no_caption: bool = False
+        self.caption_uploads: bool = False
         self.tools: bool = False
 
 
@@ -92,6 +93,13 @@ def _early_cli(argv: list[str] | None = None) -> _Args:
     parser.add_argument("--no-caption", dest="no_caption", action="store_true",
                         help="--ingest-dir: skip the vision caption pass "
                              "(OCR only). Faster, and free.")
+    parser.add_argument("--caption-uploads", dest="caption_uploads",
+                        action="store_true",
+                        help="caption images in files uploaded from the "
+                             "dashboard. Off by default: 25x slower (11 s -> "
+                             "278 s on the sample zip) because every image is "
+                             "a vision call on the same model the conversation "
+                             "uses. On when the images ARE the content.")
     parser.add_argument("--tools", action="store_true",
                         help="doctor only: spawn the MCP servers to count tools")
     ns = parser.parse_args(argv)
@@ -100,6 +108,7 @@ def _early_cli(argv: list[str] | None = None) -> _Args:
     args.mode = ns.mode
     args.ingest_dir = ns.ingest_dir
     args.no_caption = ns.no_caption
+    args.caption_uploads = ns.caption_uploads
     args.tools = ns.tools
 
     # --mode must reach config.py's import-time read. This happens BEFORE the
@@ -166,6 +175,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     InputAudioRawFrame,
+    LLMContextFrame,
     LLMTextFrame,
     StartFrame,
     STTMuteFrame,
@@ -675,6 +685,114 @@ class PartialTranscriptTap(FrameProcessor):
 
         if isinstance(frame, TranscriptionFrame):
             self._last = ""
+
+        await self.push_frame(frame, direction)
+
+
+class IngestNoticeTap(FrameProcessor):
+    """Tell the model what it cannot otherwise know: a file is being read.
+
+    The bug this closes
+    -------------------
+    Session 2026-11-30T1730-bf6c, from the event log:
+
+        +0.0 s  upload_received  me4_sample_data.zip
+        +0.0 s  ingest_ack       "Got it. Reading that now."
+        +0.0 s  ingest_start
+       +30.1 s  bot_text         "I still can't find that zip file"
+        +246 s  (ingest still running, nothing on the bus)
+        +496 s  (log ends -- no ingest_done)
+
+    Two separate faults, and this class fixes the second. The first was that
+    ingest took 277 s (see ``config.INGEST_CAPTION_UPLOADS``). The second is
+    that ``upload_received``, ``ingest_ack`` and ``ingest_done`` are emitted to
+    the EVENT BUS only. Nothing ever put them in the LLM context: the one
+    ``LLMMessagesAppendFrame`` in this file belongs to ``_handle_typed``, the
+    Send button. So the model was told nothing, the corpus was empty, and it
+    answered the only way it could -- by looking for a file and not finding one.
+
+    Where it sits, and why
+    ----------------------
+    Between the user aggregator and the LLM. The aggregator is what builds the
+    ``LLMContextFrame`` for a turn; anything upstream of it sees the frame
+    before the turn's message is in it. Sitting here means the notice is added
+    to a context that already contains the question, and removed again before
+    the next turn, so it is never mistaken for something the user said.
+
+    Why a system message and not the system prompt
+    ----------------------------------------------
+    The prompt is built once and the clock is refreshed in it per inference
+    (see ``ClockedLLMService``). This notice changes on a timescale of seconds
+    and must disappear when the ingest ends. Rewriting the prompt each turn to
+    carry a transient fact would make the prompt a moving target; a message is
+    scoped to the turn, which is exactly the lifetime wanted.
+
+    Removal is by IDENTITY, not by content. Two ingests can produce the same
+    sentence, and a substring match would remove the wrong one -- or fail to
+    remove any and leave the model insisting a file is still loading long after
+    it finished.
+    """
+
+    def __init__(self, ingest_worker, recent_secs: float = 180.0):
+        super().__init__()
+        self._worker = ingest_worker
+        self._recent_secs = recent_secs
+        # The message object this tap inserted, if any. Identity is the key.
+        self._inserted = None
+        # Last text inserted, so an unchanged notice is not re-added (it would
+        # otherwise accumulate one message per turn for the whole ingest).
+        self._inserted_text = ""
+
+    def _notice(self) -> str:
+        if self._worker is None:
+            return ""
+        try:
+            return self._worker.notice(self._recent_secs) or ""
+        except Exception as exc:  # noqa: BLE001
+            # A notice is an improvement, not a dependency. If the worker's
+            # state is unreadable the turn must still happen.
+            logger.debug("ingest notice unavailable: %s", exc)
+            return ""
+
+    def _strip(self, context) -> None:
+        if self._inserted is None:
+            return
+        try:
+            messages = context.get_messages()
+            context.set_messages([m for m in messages if m is not self._inserted])
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not remove ingest notice: %s", exc)
+        self._inserted = None
+        self._inserted_text = ""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+            return
+
+        context = frame.context
+        text = self._notice()
+
+        # Always clear the previous turn's notice first: its elapsed figure is
+        # already wrong, and a stale "still reading" is the exact failure this
+        # class exists to prevent.
+        self._strip(context)
+
+        if text:
+            message = {"role": "system", "content": text}
+            try:
+                context.add_message(message)
+                # add_message appends the dict itself (no copy), so this is the
+                # object the context holds and identity removal is exact.
+                self._inserted = message
+                self._inserted_text = text
+                logger.info(" ingest notice on this turn: {}", text[:90])
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("could not add ingest notice: %s", exc)
+                self._inserted = None
+                self._inserted_text = ""
 
         await self.push_frame(frame, direction)
 
@@ -1314,6 +1432,13 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
         ingest_worker=ingest_worker_instance,
     ))
     stages.append(user_agg)
+    # Between the aggregator and the LLM, so the notice lands in a context that
+    # already holds the user's question and is gone before the next turn.
+    # See IngestNoticeTap for why it cannot sit further upstream or down.
+    stages.append(IngestNoticeTap(
+        ingest_worker_instance,
+        recent_secs=config.INGEST_NOTICE_RECENT_SECS,
+    ))
     stages.append(llm)
     # TTS comes straight after the LLM. The assistant aggregator must come AFTER
     # it, not before: LLMAssistantAggregator.process_frame() has no TextFrame
@@ -1394,6 +1519,10 @@ async def run() -> None:
         corpus_dir=_iw.corpus_dir_for_session(),
         jail_dir=_iw.jail_dir_for_session(),
         bus=bus,
+        # Uploads are caption-free unless asked for. The flag and the config
+        # default agree; the flag exists so a session can opt in without an
+        # environment variable. See config.INGEST_CAPTION_UPLOADS for the 25x.
+        caption=(True if getattr(_ARGS, "caption_uploads", False) else None),
     )
     ingest_worker_instance.start()
 

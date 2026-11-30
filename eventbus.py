@@ -75,10 +75,16 @@ class EventBus:
         self._approval_event: Optional[dict] = None
 
     # -- emit ---------------------------------------------------------------
-    async def emit(self, kind: str, **fields: Any) -> None:
+    async def emit(self, event_kind: str, **fields: Any) -> None:
         """Record one event. Runs the (blocking) file write off the event
-        loop so a slow disk never stalls audio."""
-        event = {"kind": kind, **fields}
+        loop so a slow disk never stalls audio.
+
+        ``event_kind`` rather than ``kind``: callers pass document summaries
+        through here, and a summary has a "kind" key of its own. Naming this
+        parameter ``kind`` turned that into "got multiple values for argument
+        'kind'" and lost the event.
+        """
+        event = {"kind": event_kind, **fields}
         await asyncio.to_thread(self._append, event)
 
     def _append(self, event: dict) -> None:

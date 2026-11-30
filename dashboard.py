@@ -1094,6 +1094,45 @@ def render_event(ev: dict) -> None:
             unsafe_allow_html=True,
         )
 
+    # The ingest events (ME4-upload-fix). They were emitted to the log all
+    # along and rendered by nothing, so the person who uploaded a file saw
+    # "Reading that now" and then silence -- no progress, no completion, no
+    # failure. These four lines are what make the wait visible and, when it
+    # fails, say so instead of leaving "the agent cannot see my file" as the
+    # only evidence.
+    elif kind == "upload_received":
+        st.markdown(
+            f'<div class="fw-meta">\U0001f4ce received {_esc(ev.get("file", ""))} \u00b7 {ts}</div>',
+            unsafe_allow_html=True,
+        )
+
+    elif kind == "ingest_start":
+        st.markdown(
+            f'<div class="fw-meta">\U0001f4d6 reading {_esc(ev.get("file", ""))}\u2026 \u00b7 {ts}</div>',
+            unsafe_allow_html=True,
+        )
+
+    elif kind == "ingest_done":
+        docs = ev.get("documents", 0)
+        blocks = ev.get("blocks", 0)
+        secs = ev.get("elapsed", 0)
+        try:
+            took = f"{float(secs):.1f}s"
+        except (TypeError, ValueError):
+            took = str(secs)
+        st.markdown(
+            f'<div class="fw-meta">\u2705 read {docs} document(s), {blocks} block(s) '
+            f'in {took} \u00b7 {ts}</div>',
+            unsafe_allow_html=True,
+        )
+
+    elif kind == "ingest_failed":
+        st.markdown(
+            f'<div class="fw-meta">\u26a0\ufe0f could not read {_esc(ev.get("file", ""))}: '
+            f'{_esc(ev.get("error", ""))} \u00b7 {ts}</div>',
+            unsafe_allow_html=True,
+        )
+
     elif kind == "bot_started":
         st.markdown(
             f'<div class="fw-meta" style="margin-left:2.4rem">\U0001f50a speaking\u2026 \u00b7 {ts}</div>',

@@ -1337,6 +1337,19 @@ def write_text_corpus(docs: Iterable[Document], dest_dir: str,
             continue
         written.append(out_path)
         if on_event:
+            # The event name is passed positionally into the FIRST parameter of
+            # whatever callback the caller supplied. That parameter must not be
+            # named anything a document summary can carry: ``doc.summary()`` has
+            # a "kind" key (the document type), and a callback declared as
+            # ``on_event(kind, **fields)`` therefore raised
+            #
+            #   TypeError: got multiple values for argument 'kind'
+            #
+            # on the FIRST document of every ingest. IngestWorker used exactly
+            # that signature, so no dashboard upload had ever completed -- the
+            # worker caught the TypeError as a generic failure, emitted
+            # ingest_failed, and the corpus stayed empty. Hence "I can't see the
+            # file" even after a quarter of an hour.
             on_event("ingest_document", **doc.summary())
     return written
 
@@ -1388,8 +1401,30 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
         skipped_unsupported = 0
 
     started = time.time()
+    # ``on_document`` and ``on_event`` are two different protocols and must not
+    # share a callback. ingest_paths calls ``on_document(doc)`` with a Document
+    # OBJECT as the only argument; write_text_corpus calls
+    # ``on_event("ingest_document", **doc.summary())`` with an event NAME.
+    #
+    # Passing ``on_event`` straight through as ``on_document`` meant the
+    # callback was handed a Document where it expected a string. With the old
+    # signature ``on_event(kind, **fields)`` that silently made the event kind a
+    # Document repr -- which then went into the event log, and (once the ingest
+    # notice existed) into the model's context. The progress event is the
+    # adapter's job, so it is spelled out here instead.
+    def _on_document(doc) -> None:
+        if on_event is None:
+            return
+        try:
+            on_event("ingest_parsed",
+                     file=getattr(doc, "name", "") or "",
+                     kind=getattr(doc, "kind", "") or "",
+                     blocks=len(getattr(doc, "blocks", []) or []))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("progress event failed: %s", exc)
+
     docs = ingest_paths(candidates, jail_dir=jail_dir, caption=caption,
-                        on_document=on_event)
+                        on_document=_on_document)
     written = write_text_corpus(docs, corpus_dir, on_event=on_event)
 
     return {

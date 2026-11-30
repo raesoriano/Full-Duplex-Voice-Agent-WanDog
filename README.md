@@ -248,8 +248,33 @@ without taking the other down:
 
 The composer is pinned to the bottom, with the mic on the left (where Ollama
 puts web search), the text box in the middle, and Send — which becomes Stop
-while a turn is in flight — on the right. File upload and model selection are
-disabled placeholders, kept so the layout is already final.
+while a turn is in flight — on the right. File upload works: the file is
+written into the session's `work/uploads/`, the agent is told its path, and the
+ingest runs on a worker thread so the voice pipeline never stalls. Model
+selection is still a disabled placeholder, kept so the layout is already final.
+
+### Uploading a file
+
+The uploader is asynchronous, and three things about that are worth knowing:
+
+| | |
+|---|---|
+| Acknowledgement | Fixed text, spoken immediately ("Got it. Reading that now.") — not a model turn |
+| Progress | `upload_received` → `ingest_start` → `ingest_done` (or `ingest_failed`) on the dashboard |
+| Speed | ~7 s for the 12-document / 33-image sample zip, without captions |
+| Captions | **Off by default.** `--caption-uploads` or `WANDOG_INGEST_CAPTION=1` turns them on: 278 s for the same zip, because every image is a vision call on the model the conversation is using |
+
+While an ingest runs, the agent is told so on each turn — the file name, how
+many seconds it has been, and the current stage — so it says "still reading
+that" instead of "I can't see a file". For a few minutes after it finishes it is
+told the file is indexed and searchable, which stops it repeating the earlier
+answer. Both notes are removed from the context as soon as they stop being true.
+
+To skip the wait entirely, ingest before you start listening:
+
+```bash
+.venv/bin/python agent.py --ingest-dir /path/to/files --no-caption
+```
 
 The mic is blue while the agent is accepting audio and monochrome while muted.
 `tools/shot.py` screenshots the running page after it hydrates (plain

@@ -53,17 +53,44 @@ class IngestWorker:
     """One background thread that ingests files into the session's corpus."""
 
     def __init__(self, corpus_dir: str, jail_dir: str,
-                 bus=None, caption: bool = True) -> None:
+                 bus=None, caption: Optional[bool] = None) -> None:
         self.corpus_dir = corpus_dir
         self.jail_dir = jail_dir
         self.bus = bus
-        self.caption = caption
+        # Captioning is OPT-IN, not opt-out.
+        #
+        # It was opt-out (``caption: bool = True``, hardcoded True at the call
+        # site), and that single default is what made an upload look broken.
+        # Measured on the 12-document / 33-image sample zip:
+        #
+        #     caption=False   11.2 s   128 blocks   55,903 chars
+        #     caption=True   277.6 s   156 blocks   75,967 chars
+        #
+        # 25x, because every image is a separate vision call against the same
+        # Ollama endpoint the conversation uses -- so those calls queue behind
+        # the user's own turns and the delay compounds. The user was told "Got
+        # it. Reading that now.", asked about the file 30 s later, and the agent
+        # said it could not find it, because ingest had four minutes to run.
+        #
+        # Captions are worth having when someone asks for them (a deck of
+        # diagrams). They are not worth a quarter-hour of silence by default.
+        self.caption = (config.INGEST_CAPTION_UPLOADS if caption is None
+                        else bool(caption))
         self._queue: "queue.Queue[tuple]" = queue.Queue(maxsize=MAX_QUEUE)
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self.busy = False
         self.results: list = []
+        # What the agent needs in order to say something true about a file it
+        # cannot answer from yet. Guarded by ``_lock``: the worker thread writes,
+        # the event loop reads.
+        self.started_at: Optional[float] = None     # when the current run began
+        self.current: str = ""                      # its label
+        self.stage: str = ""                        # last progress event
+        self.finished_at: Optional[float] = None    # when the last run ended
+        self.last_label: str = ""                   # what it was
+        self.last_error: str = ""                   # "" when it worked
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
@@ -98,6 +125,72 @@ class IngestWorker:
     def pending(self) -> int:
         return self._queue.qsize()
 
+    # -- what the agent may say about a file it has not got yet -------------
+    def status(self) -> dict:
+        """A snapshot the LLM side can turn into one honest sentence.
+
+        Everything here exists so the model can answer "still reading it" with
+        the real number of seconds instead of "I don't see a file". The previous
+        behaviour was to tell the model nothing at all, which left it free to
+        answer from an empty corpus and conclude the file was missing.
+        """
+        with self._lock:
+            started = self.started_at
+            finished = self.finished_at
+            current = self.current
+            stage = self.stage
+            last_label = self.last_label
+            last_error = self.last_error
+        now = time.time()
+        running = bool(self.busy)
+        queued = self.pending
+        elapsed = round(now - started, 1) if (running and started) else 0.0
+        since = round(now - finished, 1) if finished else None
+        return {
+            "running": running,
+            "queued": queued,
+            "current": current,
+            "stage": stage,
+            "elapsed": elapsed,
+            "last_label": last_label,
+            "last_error": last_error,
+            "since_finished": since,
+            "caption": bool(self.caption),
+        }
+
+    def notice(self, recent_secs: float = 180.0) -> str:
+        """One line for the model, or "" when there is nothing worth saying.
+
+        Deliberately terse and factual. It is appended to the turn's context as
+        a system message, so it costs tokens on every turn it appears -- which
+        is why it says nothing at all once the dust has settled.
+        """
+        st = self.status()
+        if st["running"] or st["queued"]:
+            who = st["current"] or "the file"
+            bits = [f"A file ({who}) is still being read into the document "
+                    f"index, {st['elapsed']:.0f}s so far"]
+            if st["stage"]:
+                bits.append(f"current stage {st['stage']}")
+            if st["queued"]:
+                bits.append(f"{st['queued']} more queued")
+            head = "; ".join(bits)
+            return (f"{head}. Its contents are NOT searchable yet. Do not say "
+                    f"the file is missing or that you cannot see it. Say it is "
+                    f"still being read, and offer to answer once it is in.")
+        since = st["since_finished"]
+        if since is not None and since <= recent_secs:
+            who = st["last_label"] or "the file"
+            if st["last_error"]:
+                return (f"The file ({who}) finished being read but FAILED: "
+                        f"{st['last_error']}. Tell the user that, plainly, "
+                        f"rather than saying it is missing.")
+            return (f"The file ({who}) was indexed {since:.0f}s ago and its "
+                    f"contents ARE searchable now with local_search. If the "
+                    f"user asks about it, search the corpus -- do not say you "
+                    f"cannot see the file.")
+        return ""
+
     # -- the worker --------------------------------------------------------
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -109,22 +202,47 @@ class IngestWorker:
                 break
             path, label = item
             self.busy = True
+            with self._lock:
+                self.started_at = time.time()
+                self.current = label or os.path.basename(path)
+                self.stage = "starting"
+                self.last_error = ""
             try:
                 self._ingest_one(path, label)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("ingest failed for %s", path)
+                with self._lock:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
                 self._emit("ingest_failed", file=os.path.basename(path),
                            error=f"{type(exc).__name__}: {exc}")
             finally:
                 self.busy = False
+                with self._lock:
+                    self.finished_at = time.time()
+                    self.last_label = self.current
+                    self.stage = ""
                 self._queue.task_done()
 
     def _ingest_one(self, path: str, label: str) -> None:
         started = time.time()
         self._emit("ingest_start", file=os.path.basename(path), label=label)
 
-        def on_event(kind: str, **fields) -> None:
-            self._emit(kind, **fields)
+        def on_event(event_name: str, **fields) -> None:
+            # ``event_name``, not ``kind``. ``ingest.write_text_corpus`` calls
+            # this as ``on_event("ingest_document", **doc.summary())``, and
+            # summary() carries a "kind" key -- so a parameter called ``kind``
+            # made every ingest die on its first document with
+            # "got multiple values for argument 'kind'".
+            #
+            # ``stage`` is kept SHORT on purpose. It is injected into the model's
+            # context by IngestNoticeTap, and it is written from a thread, so it
+            # must never hold a payload: an earlier version stored whatever the
+            # callback received, which for on_document was a whole Document
+            # repr (thousands of characters) with the entire slide text in it.
+            if isinstance(event_name, str) and len(event_name) <= 40:
+                with self._lock:
+                    self.stage = event_name
+            self._emit(event_name, **fields)
 
         result = ingest.ingest_dir(
             path, corpus_dir=self.corpus_dir, jail_dir=self.jail_dir,
@@ -132,6 +250,14 @@ class IngestWorker:
         result["elapsed"] = round(time.time() - started, 2)
         with self._lock:
             self.results.append(result)
+        # Record the upload in the session's notes and meta.json.
+        #
+        # Only ``ingest_now()`` did this, so the --ingest-dir path left a record
+        # and the dashboard-upload path left nothing: after two uploads
+        # meta.json still read "uploads": [], and the session's handover could
+        # not say what it had been given. The worker is the thing that actually
+        # ingests an upload, so the worker is where the record belongs.
+        self._note_upload(path, label, result)
         self._emit("ingest_done", **{k: result[k] for k in
                                      ("source", "files_seen", "documents",
                                       "indexed_files", "blocks", "chars",
@@ -140,12 +266,34 @@ class IngestWorker:
                     os.path.basename(path), result["documents"],
                     result["blocks"], result["elapsed"])
 
-    def _emit(self, kind: str, **fields) -> None:
+    def _note_upload(self, path: str, label: str, result: dict) -> None:
+        """Write the upload into the session's notes. Never raises.
+
+        Best effort by design: a session with no SESSION_ID (the tests) or an
+        unwritable notes file must not fail an ingest that already succeeded.
+        """
+        sid = getattr(config, "SESSION_ID", "") or ""
+        if not sid:
+            return
+        name = label or os.path.basename(path)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = int(result.get("chars") or 0)
+        try:
+            import session as session_mod
+            session_mod.note_upload(sid, name, size)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not note upload %s: %s", name, exc)
+
+    def _emit(self, event_kind: str, **fields) -> None:
+        # ``event_kind``, not ``kind``, for the same reason as on_event above:
+        # a document summary carries a "kind" key, and this is where it lands.
         if self.bus is None:
             return
         try:
             import asyncio
-            coro = self.bus.emit(kind, **fields)
+            coro = self.bus.emit(event_kind, **fields)
             # The bus is async; this thread is not. Schedule onto the loop the
             # bus was created on when there is one, else drop (the dashboard
             # still shows the final state from `results`).
