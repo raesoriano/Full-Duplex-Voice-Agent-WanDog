@@ -655,7 +655,7 @@ DASHBOARD_UPLOAD_FILE = os.environ.get(
     "WANDOG_DASHBOARD_UPLOAD",
     str(Path(DASHBOARD_LOG).with_name(Path(DASHBOARD_LOG).name + ".upload.json")))
 
-# Does an uploaded file get the vision-caption pass? (ME4 upload fix)
+# Does an uploaded file get the vision-caption pass DURING the upload?
 #
 # No, by default, and the default is the fix. Captioning runs one vision call
 # per extracted image against the same Ollama endpoint the conversation uses.
@@ -670,8 +670,14 @@ DASHBOARD_UPLOAD_FILE = os.environ.get(
 # while the reader is still working -- which is exactly what happened in
 # session 2026-11-30T1730-bf6c.
 #
-# Set to 1 (or pass --caption-uploads) when the images are the point: a deck of
-# diagrams, a photographed worksheet. Budget minutes, not seconds.
+# This flag no longer means "no captions ever". Off means the pictures are
+# extracted and saved during the upload, and described afterwards by a
+# background pass (captions.py) that writes each caption into the corpus as it
+# arrives. The upload stays fast and the images still become searchable.
+#
+# Set to 1 (or pass --caption-uploads) to caption inline instead: the ingest
+# then does not return until every picture has been described. Budget minutes,
+# not seconds.
 INGEST_CAPTION_UPLOADS = os.environ.get(
     "WANDOG_INGEST_CAPTION", "0").strip().lower() in ("1", "true", "yes", "on")
 

@@ -695,14 +695,29 @@ def _image_ext(partname, blob: bytes) -> str:
     ``suffix``. Its ``str()`` is ``/ppt/media/image6.png``. The bytes are the
     second opinion because a part name is whatever the producer wrote, and a
     PNG called ``image1.emf`` would be handed to a vision call as EMF.
+
+    Returns ``""`` when the bytes are not a raster image at all. That empty
+    string is the important part. This used to end with ``return "png"``, so an
+    EMF metafile -- which PowerPoint stores for charts, equations and grouped
+    drawings -- was written to disk as ``...png``. It was then handed to the
+    vision endpoint, which correctly rejected it:
+
+        HTTP 400 invalid image: expected image mime type, got
+        "application/octet-stream"
+
+    and to OCR, which returned nothing. Measured on the ME4 deck: 1 of 46
+    pictures was an EMF (slide 5, 679 KB) and it was the only caption that
+    failed. A wrong extension is worse than no extension, because it turns
+    "cannot read this format" into "this file is corrupt".
     """
     name = str(partname or "")
     dot = name.rfind(".")
     slash = name.rfind("/")
+    named = ""
     if dot > slash and dot != -1:
-        ext = name[dot + 1:].lower()
-        if ext in ("png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"):
-            return "jpeg" if ext == "jpg" else ext
+        named = name[dot + 1:].lower()
+        if named in ("png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"):
+            return "jpeg" if named == "jpg" else named
     head = blob[:12] if blob else b""
     if head.startswith(b"\x89PNG"):
         return "png"
@@ -712,7 +727,22 @@ def _image_ext(partname, blob: bytes) -> str:
         return "gif"
     if head.startswith(b"BM"):
         return "bmp"
-    return "png"
+    # EMF begins 01 00 00 00 (EMR_HEADER) or with the " EMF" signature at
+    # offset 40; WMF begins with a placeable header D7 CD C6 9A.
+    if head.startswith(b"\xd7\xcd\xc6\x9a"):
+        return "wmf"
+    if head.startswith(b"\x01\x00\x00\x00") or blob[40:44] == b" EMF":
+        return "emf"
+    if head.startswith(b"II*\x00") or head.startswith(b"MM\x00*"):
+        return "tiff"
+    if blob[8:12] == b"WEBP":
+        return "webp"
+    if named:
+        # The part name claimed a raster type the bytes do not support. Trust
+        # the bytes: keep the claim out of the filename so nothing downstream
+        # tries to decode it as what it is not.
+        return ""
+    return ""
 
 
 def _pptx_pictures(root, part, ns) -> list:
@@ -1342,19 +1372,56 @@ def _ocr_pdf_page(path: str, page_no: int) -> str:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _image_placeholder(img: dict, loc: str) -> str:
+def _safe_stem(text: str) -> str:
+    """A filename fragment safe on every filesystem, and short.
+
+    Locators look like ``slide 4/img 2`` or ``page 12/fig 3``. Slashes and
+    spaces are the two that break a path, so both collapse to ``_``. Length is
+    capped because a locator is not a filename and a 200-character one would
+    hit PATH_MAX on a nested session directory.
+    """
+    keep = []
+    for ch in str(text or ""):
+        if ch.isalnum() or ch in "-_.":
+            keep.append(ch)
+        else:
+            keep.append("_")
+    out = "".join(keep).strip("_")
+    while "__" in out:
+        out = out.replace("__", "_")
+    return (out or "image")[:60]
+
+
+def _image_placeholder(img: dict, loc: str, path: str = "") -> str:
     """One line standing in for a picture that produced no text.
 
     Not a caption, and it must not read like one -- a model that mistakes this
     for a description will answer from it. It states what is known: a picture
     is at this locator, roughly how big it is, and that nothing read it.
+
+    It also states WHERE the picture is. The earlier version told the model to
+    "ask for captioning" and gave it no way to do so: there was no such tool,
+    and with captioning off by default the bytes were never written to disk, so
+    even a tool could not have found them. A promise nothing can keep is worse
+    than silence, because it reads as an instruction the model failed to
+    follow. Now the path is in the text, and ``caption_image`` takes it.
     """
     kb = max(1, len(img.get("bytes") or b"") // 1024)
     kind = img.get("source") or "embedded"
     origin = "drawn (vector)" if kind == "vector" else "embedded"
+    raster = bool(img.get("ext"))
+    where = f" Saved at {path}." if path else ""
+    if not raster:
+        # A metafile (EMF/WMF) or something else that is not a raster image. No
+        # vision call can describe it and no OCR can read it, so saying "call
+        # caption_image" would send the model to a tool that can only fail.
+        return (f"[picture at {loc}: {origin}, {kb} KB. It is a vector metafile, "
+                f"not a raster image, so it cannot be described or OCR'd. Its "
+                f"content is not searchable.{where}]")
+    how = (" Call caption_image with that path to describe it."
+           if path else " It was not saved, so it cannot be described later.")
     return (f"[picture at {loc}: {origin}, {kb} KB. No text was read from it "
-            f"and it was not described -- ask for captioning if its contents "
-            f"matter.]")
+            f"and it was not described.{where}{how}]")
 
 
 def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
@@ -1397,6 +1464,31 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
         doc.refusals.append(vision_note)
 
     os.makedirs(jail_dir, exist_ok=True)
+
+    # Persist every extracted picture, whether or not a caption is being made
+    # now. This is the difference between an image that can be captioned later
+    # and one that is gone forever.
+    #
+    # Before this, the bytes were only written to disk inside the `have_vision`
+    # branch, because the vision call reads a *path*. With captioning off by
+    # default, the fast path wrote nothing: the picture was extracted, counted
+    # in `images`, turned into a placeholder that said "ask for captioning" --
+    # and then the bytes were dropped when the Document was garbage collected.
+    # No later pass could recover them, so that promise was unkeepable by
+    # construction, not just unimplemented. Measured: 34 images on disk in the
+    # session's uploads/ after four ingests of a 46-image corpus.
+    #
+    # The name is stable across runs -- the same picture in the same document
+    # gets the same path -- so a caption cache keyed on the path survives a
+    # re-ingest of the same file.
+    img_root = os.path.join(jail_dir, "images")
+    try:
+        os.makedirs(img_root, exist_ok=True)
+    except OSError:
+        img_root = jail_dir
+    stem = _safe_stem(Path(doc.source_path).stem) if doc.source_path else "doc"
+    persisted = 0
+
     for idx, img in enumerate(doc.images, 1):
         data = img["bytes"]
         loc = img["locator"] or "image"
@@ -1406,35 +1498,58 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
             doc.blocks.append((f"{loc} text" if loc else "text", ocr_text))
             img["ocr_chars"] = len(ocr_text)
 
+        # Write first, caption second -- so the bytes exist either way.
+        ext = img.get("ext") or ""
+        # An empty ext means the bytes are not a raster image: an EMF or WMF
+        # metafile, which PowerPoint uses for charts and equations. Saving it as
+        # ".png" was the old behaviour and it poisoned everything downstream --
+        # the vision endpoint rejects it, OCR reads nothing, and the file looks
+        # corrupt rather than unsupported. Save it with its true extension (or
+        # none) and say plainly that it cannot be described.
+        if ext:
+            out = os.path.join(img_root, f"{stem}--{_safe_stem(loc)}.{ext}")
+        else:
+            out = os.path.join(img_root, f"{stem}--{_safe_stem(loc)}")
+        try:
+            with open(out, "wb") as fh:
+                fh.write(data)
+            img["path"] = out
+            persisted += 1
+        except OSError as exc:
+            doc.refusals.append(f"{loc}: could not save the picture to disk ({exc})")
+
+        if not ext:
+            # No raster bytes: nothing can read it, so do not spend an OCR or a
+            # vision call finding that out.
+            doc.blocks.append((loc, _image_placeholder(img, loc, out)))
+            continue
+
         if not have_vision:
             if not ocr_text:
                 # Nothing searchable came out of this picture. Say it exists
                 # anyway: without a block its locator never reaches the index,
                 # so no question can find it and no answer can cite it -- the
                 # picture is extracted, counted, and still invisible.
-                doc.blocks.append((loc, _image_placeholder(img, loc)))
+                doc.blocks.append((loc, _image_placeholder(img, loc, out)))
             continue
-        # The bytes go to a file because the vision call reads a path; the file
-        # lives in the jail, so it is inside the same boundary as everything else.
-        ext = img.get("ext") or "png"
-        out = os.path.join(jail_dir, f"img{idx}_{img['sha256'][:8]}.{ext}")
-        try:
-            with open(out, "wb") as fh:
-                fh.write(data)
-        except OSError:
+
+        if not img.get("path"):
             continue
-        img["path"] = out
         try:
-            caption_text = llm.describe_image(out)
+            caption_text = llm.describe_image(img["path"])
         except Exception as exc:
             doc.refusals.append(f"{loc}: vision call failed ({exc})")
+            if not ocr_text:
+                doc.blocks.append((loc, _image_placeholder(img, loc, out)))
             continue
         if caption_text:
             doc.blocks.append((f"{loc} description" if loc else "description",
                                _clean(caption_text)))
             img["caption_chars"] = len(caption_text)
         elif not ocr_text:
-            doc.blocks.append((loc, _image_placeholder(img, loc)))
+            doc.blocks.append((loc, _image_placeholder(img, loc, out)))
+
+    doc.meta["images_persisted"] = persisted
 
     # A picture shown on more than one slide. The bytes were deduplicated at
     # extract time -- one image, one vision call -- but the OTHER slides still
@@ -1714,6 +1829,12 @@ def ingest_paths(paths: Iterable[str], *, jail_dir: Optional[str] = None,
     progress event, and it is called for refusals too.
     """
     docs: list = []
+    # Where extracted pictures are written. The archive temp dir is deleted at
+    # the end of this loop, so a picture written there is gone before anyone can
+    # caption it -- measured: a 46-image zip left 0 files on disk and 0 pending
+    # captions. Persistent pictures belong in the caller's jail; the unpack
+    # directory is for unpacking only.
+    image_home = jail_dir
     for path in paths:
         path = str(path)
         ext = Path(path).suffix.lower()
@@ -1737,8 +1858,8 @@ def ingest_paths(paths: Iterable[str], *, jail_dir: Optional[str] = None,
                                                  images=images))
                         continue
                     try:
-                        d = ingest_file(member, jail_dir=tmpdir, caption=caption,
-                                        images=images)
+                        d = ingest_file(member, jail_dir=image_home or tmpdir,
+                                        caption=caption, images=images)
                     except IngestRefused as exc:
                         skipped = Document(source_path=member)
                         skipped.kind = "skipped"

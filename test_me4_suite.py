@@ -66,6 +66,8 @@ SUITES = (
     ("test_tool_parity", "offline"),
     ("test_tool_secrets", "offline"),
     ("test_upload_fix", "offline"),
+    ("test_image_pdf_pptx", "offline"),
+    ("test_captions", "offline"),
 )
 
 # Suites that need a device, a network, or a live endpoint. They stay out of the

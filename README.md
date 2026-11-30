@@ -262,7 +262,39 @@ The uploader is asynchronous, and three things about that are worth knowing:
 | Acknowledgement | Fixed text, spoken immediately ("Got it. Reading that now.") — not a model turn |
 | Progress | `upload_received` → `ingest_start` → `ingest_done` (or `ingest_failed`) on the dashboard |
 | Speed | ~7 s for the 12-document / 33-image sample zip, without captions |
-| Captions | **Off by default.** `--caption-uploads` or `WANDOG_INGEST_CAPTION=1` turns them on: 278 s for the same zip, because every image is a vision call on the model the conversation is using |
+| Captions | **Off during the upload, then filled in behind the conversation.** The pictures are extracted, saved, and described by a background pass; see below |
+| On demand | `caption_image` — the model can describe one picture the moment a question needs it |
+
+### Pictures are described after the upload, not during it
+
+Captioning every image inline costs 278 s for the sample zip, because each one is
+a vision call on the same model the conversation is using. Leaving it off
+entirely is worse: the corpus then holds a placeholder per picture, the model
+reads "No text was read from it", and answers that it cannot see the image — which
+is exactly what was reported.
+
+So an upload does three things in order:
+
+1. **Extract and save** every picture to `uploads/images/<document>--<locator>.png`.
+   This happens whether or not anything is captioned, because a picture that is
+   not on disk cannot be captioned later.
+2. **Index** the text immediately (~7 s). Placeholders stand in for the pictures.
+3. **Describe** the pictures on a background thread, a few at a time, writing
+   each caption into the corpus file as it arrives. The text is searchable within
+   seconds; the images fill in over the next few minutes.
+
+Captions are cached by content hash in `uploads/local_search/captions.json`, so
+re-uploading the same file, or the same deck with one slide changed, costs
+nothing for the pictures that did not change.
+
+`caption_image` closes the loop for the gap between step 2 and step 3: when a
+question arrives while a picture is still a placeholder, the model can call it
+with the path the placeholder names and get a description for that turn.
+
+A picture that is not a raster image — an EMF or WMF metafile, which PowerPoint
+uses for charts and equations — is saved without a fake extension and its
+placeholder says plainly that it cannot be described. It is never offered to
+`caption_image`, because that call could only fail.
 
 ### What each parser can see
 

@@ -271,6 +271,37 @@ class IngestWorker:
                     os.path.basename(path), result["documents"],
                     result["blocks"], result["elapsed"])
 
+        # Pictures the user can now find but not read. Fill them in behind the
+        # conversation instead of making the upload wait -- see captions.py for
+        # why this is a separate pass and not part of the ingest.
+        self._start_captioning(result)
+
+    def _start_captioning(self, result: dict) -> None:
+        """Kick off the background caption pass, unless there is nothing to do.
+
+        Only when the ingest skipped captions: if ``caption`` was on, the text
+        is already there and a second pass would just confirm it. The pass is
+        idempotent either way, so a wrong guess costs a few cache lookups.
+        """
+        if self.caption:
+            return
+        if not int(result.get("images") or 0):
+            return
+        try:
+            import captions
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("captioner unavailable: %s", exc)
+            return
+        # One thread per run, replaced each time. The previous run's thread may
+        # still be working through the same pictures; the cache makes the
+        # overlap harmless, and stopping it would leave a half-written file.
+        try:
+            self._caption_thread = captions.start_background(
+                self.corpus_dir, bus=self.bus,
+                name=f"captioner-{int(time.time())}")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not start captioner: %s", exc)
+
     def _note_upload(self, path: str, label: str, result: dict) -> None:
         """Write the upload into the session's notes. Never raises.
 

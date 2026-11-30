@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable, Optional
+from pathlib import Path
 
 from loguru import logger
 
@@ -1427,9 +1428,58 @@ class ToolBridgeProcessor(FrameProcessor):
             for tool in await server.list_tools():
                 self.tools.append(self._make_tool(server, tool))
                 self._tool_server[tool.name] = server
+        # WanDog's own tools, after the servers'. No MCP process serves these,
+        # so they are built here rather than discovered -- but they must appear
+        # in the same list, or the model cannot see them and the corpus
+        # placeholders that tell it to call `caption_image` stay unanswerable.
+        self._add_local_tools()
         logger.info("Tool bridge ready: {} tools from {} server(s)",
                     len(self.tools), len(self.servers))
         return self.tools
+
+    def _add_local_tools(self) -> None:
+        """Register the tools WanDog serves itself. Idempotent."""
+        if any(getattr(t, "__name__", "") == "caption_image" for t in self.tools):
+            return
+        schema = {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": ("Absolute path to the picture, exactly as "
+                                    "given after \"Saved at\" in its "
+                                    "placeholder block."),
+                },
+            },
+            "required": ["path"],
+        }
+        description = (
+            "Describe a picture from an uploaded document that was extracted "
+            "but never read, so its contents can be searched and cited. Use it "
+            "when a document block says \"Call caption_image with that path\". "
+            "The caption is cached and written into the document, so asking "
+            "about the same picture twice costs one vision call."
+        )
+        self.tools.append(self._make_local_tool("caption_image", description,
+                                               schema))
+
+    def _make_local_tool(self, name: str, description: str,
+                         schema: dict) -> Callable:
+        """A tool WanDog serves itself, shaped exactly like a discovered one.
+
+        Delegates to :meth:`_make_tool` rather than repeating its signature
+        construction. Pipecat introspects the signature to build the function
+        schema, so a second hand-written path would drift from the first and
+        the drift would only show up as a tool the model calls wrongly.
+        """
+        class _LocalTool:
+            pass
+        shim = _LocalTool()
+        shim.name = name
+        shim.description = description
+        shim.input_schema = schema
+        shim.server_name = "WanDogLocal"
+        return self._make_tool(shim, shim)
 
     def _make_tool(self, server: OnItMCPServer, tool: Any) -> Callable:
         name = tool.name
@@ -1511,6 +1561,16 @@ class ToolBridgeProcessor(FrameProcessor):
             # A pathless write_file is a truncated reply, not a forgotten
             # argument. Answer with the real cause so the retry differs.
             path_hint = _missing_path_hint(name, call_args)
+            # caption_image is WanDog's own tool, not one of OnIt's servers'.
+            # It lives here because the placeholder blocks in the corpus tell
+            # the model to call it, and a promise nothing answers is worse than
+            # no promise: the model reads "call caption_image" as an instruction
+            # it must have failed to follow. Handled before the MCP dispatch
+            # because no MCP server has a tool by that name.
+            if name == "caption_image":
+                text = await self._caption_image(call_args)
+                await self._deliver(params, name, text, started, call_args)
+                return
             if path_hint is not None:
                 if self.guard.bus is not None:
                     # Mirror guard.handle's two events, including the
@@ -1614,8 +1674,102 @@ class ToolBridgeProcessor(FrameProcessor):
         _handler.__doc__ = docstring
         _handler.__signature__ = inspect.Signature(parameters=params)
         _handler.__onit_schema__ = schema  # type: ignore[attr-defined]
-        _handler.__onit_server__ = server.name  # type: ignore[attr-defined]
+        _handler.__onit_server__ = getattr(server, "server_name", None) or server.name  # type: ignore[attr-defined]
         return _handler
+
+    async def _caption_image(self, call_args: dict) -> str:
+        """Describe one picture that the corpus could not read. WanDog's own tool.
+
+        The corpus blocks say "Call caption_image with that path to describe
+        it", so the tool has to exist and has to accept exactly that path. It
+        does three things beyond the raw vision call:
+
+        - checks the path is inside this session's jail, because the model
+          supplies it and a model-supplied path is untrusted input;
+        - caches the caption by content hash, so asking twice costs nothing and
+          the background pass picks the text up rather than redoing it;
+        - writes the caption into the corpus ``.md``, so the answer the model
+          just gave is now citable by every later question, not only this one.
+        """
+        import captions as captions_mod
+
+        raw = call_args.get("path") or call_args.get("image") or ""
+        path = str(raw).strip().strip('"').strip("'")
+        if not path:
+            return ("[caption_image] No path given. The picture's path is in its "
+                    "placeholder block, after \"Saved at\".")
+        if not os.path.isabs(path):
+            return f"[caption_image] {path} is not an absolute path."
+        real = os.path.realpath(path)
+        jail = os.path.realpath(config.MCP_DATA_PATH or "")
+        # The jail check is the reason this cannot simply be a bash call: the
+        # model may name any path, and only one directory is allowed.
+        allowed = [jail] if jail else []
+        docs = getattr(config, "MCP_DOCUMENTS_PATH", "") or ""
+        if docs:
+            allowed.append(os.path.realpath(docs))
+        if not any(real == a or real.startswith(a + os.sep) for a in allowed):
+            return (f"[caption_image] {path} is outside the session's folder "
+                    f"({jail}); refusing to read it.")
+        if not os.path.exists(real):
+            return f"[caption_image] {path} does not exist."
+
+        sha = captions_mod.sha256_file(real)
+        cache = captions_mod.CaptionCache(config.MCP_DATA_PATH or jail)
+        cached = cache.get(sha)
+        if cached:
+            return f"{cached}\n\n(from the caption cache)"
+
+        import llm
+        if not llm.vision_available():
+            return ("[caption_image] Vision is not available from the model "
+                    "endpoint, so this picture cannot be described.")
+        try:
+            text = (llm.describe_image(real) or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            return f"[caption_image] The vision call failed: {exc}"
+        if not text:
+            return ("[caption_image] The model returned no description for this "
+                    "picture -- it may be blank or unreadable.")
+
+        cache.put(sha, text, path=real,
+                  model=getattr(llm, "VISION_MODEL", "") or "")
+        # Put it in the corpus so the next question finds it without a tool call.
+        loc = os.path.basename(real).replace("--", " ").rsplit(".", 1)[0]
+        for md in Path(config.MCP_DATA_PATH or jail).glob("*.md"):
+            try:
+                body = md.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if real not in body:
+                continue
+            for block in re.split(r"^## ", body, flags=re.M)[1:]:
+                head = block.split("\n", 1)[0].strip()
+                if real in block and captions_mod.apply_caption(str(md), head, text):
+                    break
+            break
+        return text
+
+    async def _deliver(self, params, name: str, text: str, started: float,
+                       call_args: dict) -> None:
+        """Settle a locally-served tool call: log it, then hand back the result.
+
+        Mirrors the tail of the MCP path so a local tool is as observable as a
+        remote one -- same ``tool_turn`` event, same cap on what the model sees,
+        same guarantee that the call is settled even when the result is an
+        error string.
+        """
+        full = text if isinstance(text, str) else str(text)
+        model_text = _cap_for_model(full, config.MCP_MODEL_RESULT_CHARS,
+                                    query=call_args.get("query"))
+        if self.guard is not None and self.guard.bus is not None:
+            await self.guard.bus.emit(
+                "tool_turn", tool=name,
+                ms=int((time.monotonic() - started) * 1000),
+                result_chars=len(full), model_chars=len(model_text),
+                truncated=model_text != full,
+            )
+        await params.result_callback(model_text)
 
     async def _refresh_stale_news(self, text: str, name: str, call_args: dict,
                                   server) -> str:
