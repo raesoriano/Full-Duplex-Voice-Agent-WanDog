@@ -71,6 +71,13 @@ BATCH_PAUSE = float(os.environ.get("WANDOG_CAPTION_PAUSE", "2.0"))
 _PLACEHOLDER_RE = re.compile(r"^\[picture at [^:]+: [^\]]*\]$", re.S)
 _PLACEHOLDER_PATH_RE = re.compile(r"Saved at (?P<path>[^\]]+?)\.\s")
 
+# Every rewrite below is read-modify-write on a whole file. Two caption passes
+# can now run at once -- the startup repair and an upload's pass -- and an
+# interleaved pair would lose one side's work silently. One lock, held for the
+# duration of a rewrite, makes the pair sequential. Cheap: rewrites are
+# milliseconds and the vision calls (the slow part) happen outside it.
+_REWRITE_LOCK = threading.Lock()
+
 
 # ---------------------------------------------------------------------------
 # The cache
@@ -186,12 +193,32 @@ def is_raster(path: str) -> bool:
 
 
 def pending(corpus_dir: str, cache: Optional[CaptionCache] = None) -> list:
-    """Every (md_path, locator, image_path) in the corpus with no caption yet.
+    """Every (md_path, locator, image_path, sha) still waiting to be WRITTEN.
 
     Walks the ``.md`` files because they are the corpus -- the same thing the
-    retriever indexes. A picture is pending when its block is still a
-    placeholder that names a path, and that path exists, and the cache has no
-    entry for it. That last check is what makes a re-run cheap.
+    retriever indexes. A block is pending when it is still a placeholder that
+    names a path, and that path exists, and the bytes are a raster image.
+
+    The cache is deliberately NOT a filter here, and that is the fix for the
+    bug that made this whole pass report success while doing nothing.
+    ------------------------------------------------------------------------
+    This used to ``continue`` when ``cache.get(sha)`` was set, on the reasoning
+    that a cached picture costs nothing. But the cache is keyed by *content*
+    while the corpus is keyed by *file*, and the two can disagree: the caption
+    gets written into one copy of a document, the sha lands in captions.json,
+    and every OTHER corpus file holding the same picture -- including a newer,
+    better parse of the same deck -- is then skipped forever. Measured on a
+    real session: of 24 placeholder blocks in the newest 52-image parse, 23 had
+    a caption sitting in the cache and none of the 23 had ever been written
+    into that file. ``pending()`` returned 0, the pass emitted
+    ``captioned: 28, failed: 0, remaining: 0``, and the deck stayed
+    uncaptioned. Reporting success while leaving the corpus untouched is worse
+    than failing, because nothing retries.
+
+    So a cached sha now means "write it, do not pay for it again": the vision
+    call is skipped in :func:`caption_pending`, not the write. That also makes
+    the pass self-healing -- any corpus file that missed a caption is repaired
+    on the next run at no vision cost.
     """
     cache = cache or CaptionCache(corpus_dir)
     out = []
@@ -217,8 +244,11 @@ def pending(corpus_dir: str, cache: Optional[CaptionCache] = None) -> list:
             if not is_raster(img_path):
                 continue
             sha = sha256_file(img_path)
-            if not sha or cache.get(sha):
+            if not sha:
                 continue
+            # NOT ``if cache.get(sha): continue`` -- see the docstring. A cached
+            # caption still has to be written into THIS file; caption_pending
+            # skips the vision call, not the write.
             out.append((str(md), loc, img_path, sha))
     return out
 
@@ -252,9 +282,120 @@ def apply_caption(md_path: str, locator: str, caption: str) -> bool:
         break
     if not changed:
         return False
+    with _REWRITE_LOCK:
+        try:
+            tmp = md_path + ".tmp"
+            Path(tmp).write_text("## ".join(parts), encoding="utf-8")
+            os.replace(tmp, md_path)
+        except OSError as exc:
+            logger.debug("could not rewrite %s: %s", md_path, exc)
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Repairing the header that said "not captioned"
+# ---------------------------------------------------------------------------
+# ingest.write_text_corpus writes "Incomplete: this file was only partly read."
+# plus the reason it was not captioned -- and NOTHING ever rewrote it. The
+# background pass then filled the body with real captions while the header
+# still announced the opposite, and the header is the first thing the model
+# reads. Measured on a real deck: 29 of 52 blocks captioned, header still
+# saying "vision captioning was not run for this file", agent still answering
+# "the images were not captioned". The body was right; the summary lied.
+#
+# The claim is retired only when it is actually false: every picture block in
+# the file has real text. A refusal about anything else (a skipped archive
+# member, a sheet cap) is left alone, because that one is still true.
+
+_NO_CAPTION_RE = re.compile(
+    r"^\s*-\s*vision captioning was not run.*$", re.I | re.M)
+
+
+def _has_uncaptioned_block(text: str) -> bool:
+    """True when this corpus still holds a picture that COULD be captioned.
+
+    "Could" is the whole point, and the first version got it wrong. It counted
+    every placeholder, so a single vector metafile -- which the vision endpoint
+    will never accept, and whose placeholder already says so in its own words
+    -- kept the file marked "vision captioning was not run" forever. Measured
+    on the real deck: 52 blocks, 51 captioned, 1 metafile, header never
+    repaired.
+
+    So this mirrors :func:`pending` exactly: a block blocks retirement only if
+    it names a path that exists AND those bytes are a raster image. If nothing
+    captionable remains, the header claim is false and must go.
+    """
+    for block in re.split(r"^## ", text, flags=re.M)[1:]:
+        _, _, body = block.partition("\n")
+        body = body.strip()
+        if not _PLACEHOLDER_RE.match(body):
+            continue
+        m = _PLACEHOLDER_PATH_RE.search(body)
+        img_path = (m.group("path") or "").strip() if m else ""
+        if not img_path or not os.path.exists(img_path):
+            continue
+        if not is_raster(img_path):
+            continue
+        return True
+    return False
+
+
+def retire_incomplete_note(md_path: str) -> bool:
+    """Drop the "not captioned" claim once every picture has a caption.
+
+    Returns True if the file changed. Only the captioning refusal is removed:
+    the "Incomplete:" heading stays while any OTHER refusal is still listed,
+    because those were never addressed by captioning.
+    """
+    with _REWRITE_LOCK:
+        return _retire_locked(md_path)
+
+
+def _retire_locked(md_path: str) -> bool:
+    try:
+        text = Path(md_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if "vision captioning was not run" not in text.lower():
+        return False
+    if _has_uncaptioned_block(text):
+        return False
+
+    lines = text.split("\n")
+    kept = [ln for ln in lines if not _NO_CAPTION_RE.match(ln)]
+    # If that refusal was the only bullet under "Incomplete:", the heading is
+    # now false too -- and an empty "Incomplete:" section reads as a truncation
+    # that never happened.
+    out = []
+    i = 0
+    while i < len(kept):
+        line = kept[i]
+        if line.startswith("Incomplete:"):
+            j = i + 1
+            bullets = []
+            while j < len(kept) and kept[j].lstrip().startswith("- "):
+                bullets.append(kept[j])
+                j += 1
+            if not bullets:
+                # Drop the heading and the blank line that follows it.
+                if j < len(kept) and not kept[j].strip():
+                    j += 1
+                i = j
+                continue
+            out.append(line)
+            out.extend(bullets)
+            i = j
+            continue
+        out.append(line)
+        i += 1
+
+    new = "\n".join(out)
+    if new == text:
+        return False
     try:
         tmp = md_path + ".tmp"
-        Path(tmp).write_text("## ".join(parts), encoding="utf-8")
+        Path(tmp).write_text(new, encoding="utf-8")
         os.replace(tmp, md_path)
     except OSError as exc:
         logger.debug("could not rewrite %s: %s", md_path, exc)
@@ -293,36 +434,59 @@ def caption_pending(corpus_dir: str, *, bus=None, limit: Optional[int] = None,
 
     pause = BATCH_PAUSE if pause is None else pause
     done = 0
+    reused = 0
     for md_path, loc, img_path, sha in todo:
         if should_stop is not None and should_stop():
             break
         if limit is not None and done >= limit:
             break
-        try:
-            text = llm.describe_image(img_path)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("caption failed for %s (%s): %s", loc,
-                           os.path.basename(img_path), exc)
-            result["failed"] += 1
-            done += 1
-            continue
-        text = (text or "").strip()
-        if not text:
-            result["failed"] += 1
-            done += 1
-            continue
-        if apply_caption(md_path, loc, text):
+        # A caption already in the cache costs nothing to reuse -- but it still
+        # has to be written into THIS corpus file. Skipping the write here was
+        # the bug: the cache said "described", the .md still said "[picture ...
+        # not described]", and pending() then refused to look at it again.
+        text = cache.get(sha)
+        if text:
+            reused += 1
+        else:
+            try:
+                text = llm.describe_image(img_path)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("caption failed for %s (%s): %s", loc,
+                               os.path.basename(img_path), exc)
+                result["failed"] += 1
+                done += 1
+                continue
+            text = (text or "").strip()
+            if not text:
+                result["failed"] += 1
+                done += 1
+                continue
             cache.put(sha, text, path=img_path,
                       model=getattr(llm, "VISION_MODEL", "") or "")
+        if apply_caption(md_path, loc, text):
             result["captioned"] += 1
         done += 1
-        if done % BATCH == 0 and pause:
+        if done % BATCH == 0 and pause and not reused:
             time.sleep(pause)
+
+    result["reused"] = reused
 
     result["remaining"] = max(0, len(todo) - done)
     result["elapsed"] = round(time.time() - started, 2)
+    # Retire the "not captioned" header on every file that is now fully
+    # captioned. Done after the writes, in one pass over the corpus, so a
+    # file only loses the claim once it is actually false.
+    repaired = 0
+    try:
+        for md in sorted(Path(corpus_dir).glob("*.md")):
+            if retire_incomplete_note(str(md)):
+                repaired += 1
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("could not retire incomplete notes: %s", exc)
+    result["headers_repaired"] = repaired
     _emit(bus, "caption_done", **{k: result[k] for k in
                                   ("captioned", "failed", "remaining",
+                                   "reused", "headers_repaired",
                                    "elapsed")})
     return result
 

@@ -102,6 +102,34 @@ class IngestWorker:
         self._thread.start()
         logger.info("ingest worker started (corpus=%s)", self.corpus_dir)
 
+    def start_caption_repair(self) -> None:
+        """Repair a corpus that was captioned before the fix, at startup.
+
+        The upload path starts a caption pass when a file arrives, but nothing
+        ever looked at a corpus that was ALREADY there. So a session whose deck
+        was ingested under the broken pass stayed broken across every restart:
+        the cache held the captions, the ``.md`` still held placeholders, and
+        the header still said "vision captioning was not run". Measured on the
+        live session: 23 of 52 blocks were placeholders with a caption already
+        sitting in ``captions.json``.
+
+        This is safe to call on a healthy corpus: everything is a cache hit, so
+        it costs one directory walk and a JSON read, no vision calls, and
+        :func:`captions.retire_incomplete_note` only rewrites a file whose
+        captioning refusal has actually become false.
+        """
+        try:
+            import captions
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("captioner unavailable: %s", exc)
+            return
+        try:
+            self._caption_thread = captions.start_background(
+                self.corpus_dir, bus=self.bus, name="caption-repair")
+            logger.info("caption repair started (corpus=%s)", self.corpus_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not start caption repair: %s", exc)
+
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
         try:

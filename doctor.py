@@ -320,6 +320,21 @@ def _section_wiring(mode: str, ingest_dir: Path | None,
     print(f"  corpus (DOCUMENTS)  : {config.MCP_DOCUMENTS_PATH or '(empty)'}")
     print(f"  servers this mode   : "
           f"{', '.join(s['name'] + '/' + str(s.get('profile')) for s in config.MCP_SERVERS)}")
+    # Say the consequence, not just the config. `docs` is the default, it does
+    # not spawn the net server, and `search` lives on that server -- so the
+    # model has no web search at all. Nothing said so anywhere: the tool list
+    # simply did not contain it, the agent answered from the corpus or from its
+    # own knowledge, and "the web search is broken" was the only reasonable
+    # reading. A gap that is invisible is worse than one that is reported.
+    if config.MODE == config.MODE_DOCS:
+        print("  web search          : OFF -- docs mode does not spawn the net "
+              "server, so `search`")
+        print("                        does not exist in this process. "
+              "`--mode hybrid` adds it")
+        print("                        (documents first, web labelled as web).")
+    else:
+        print(f"  web search          : ON -- `search` is served by the net "
+              f"server (mode {config.MODE})")
     print(f"  LLM                 : {config.LLM_MODEL} @ {config.LLM_BASE_URL}")
     print(f"  ASR                 : {config.ASR_MODEL}"
           f"  streaming: {Path(config.ASR_STREAM_MODEL_DIR).name}")

@@ -1581,6 +1581,14 @@ async def run() -> None:
         caption=(True if getattr(_ARGS, "caption_uploads", False) else None),
     )
     ingest_worker_instance.start()
+    # Repair an existing corpus in the background. The upload path only ever
+    # captioned files that ARRIVED, so a deck ingested under the broken pass
+    # stayed broken across every restart: the captions were in the cache, the
+    # .md still had placeholders, and the header still said "vision captioning
+    # was not run". Cache hits, so this costs no vision calls on a healthy
+    # corpus. Skipped when captioning ran at ingest -- there is nothing to fill.
+    if not getattr(_ARGS, "caption_uploads", False):
+        ingest_worker_instance.start_caption_repair()
 
     pipeline, task, input_transport, output_transport = build_pipeline(
         api_key, bridge, bus,
@@ -1609,6 +1617,17 @@ async def run() -> None:
     if bridge is not None:
         logger.info("  Tools: {} OnIt MCP tools (jail: {})",
                     len(bridge.tools), config.MCP_DATA_PATH)
+        # Whether `search` exists at all, said out loud. In docs mode the net
+        # server is never spawned, so the tool list has no web search and the
+        # model cannot search even if asked to. The tool count above does not
+        # reveal that -- 13 tools with no `search` looks exactly like 13 tools
+        # with one -- and the absence is what made "the web search is broken"
+        # the only visible explanation.
+        if not any(getattr(t, "__name__", "") == "search" for t in bridge.tools):
+            logger.info("  Web : OFF -- no `search` tool (mode {}). "
+                        "Use --mode hybrid to add it.", config.MODE)
+        else:
+            logger.info("  Web : search available (mode {})", config.MODE)
         logger.info("  Guard: approval gate on (timeout {}s, fail-closed)",
                     config.MCP_APPROVAL_TIMEOUT)
         # Which tool keys resolved, and from where. Names and sources only --

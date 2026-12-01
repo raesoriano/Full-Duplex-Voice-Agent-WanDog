@@ -246,12 +246,52 @@ def test_pending_finds_uncaptioned_pictures():
     assert len(captions.pending(d)) == 3
 
 
-def test_pending_skips_a_picture_already_cached():
+def test_pending_keeps_a_cached_picture_that_was_never_written():
+    """A cached sha means "do not pay again", NOT "already done".
+
+    This test used to assert the opposite -- that a cached picture vanished
+    from ``pending()`` -- and that assertion WAS the bug. The cache is keyed by
+    content, the corpus by file, so a caption written into one copy of a
+    document makes every other copy holding the same picture invisible. The
+    pass then reports success forever while the file stays uncaptioned.
+    Measured on a real deck: 23 of 24 placeholder blocks had a caption in the
+    cache and none of them had ever been written into that file.
+    """
     d = _corpus_with_placeholders(2)
     todo = captions.pending(d)
     cache = captions.CaptionCache(d)
     cache.put(todo[0][3], "already described")
-    assert len(captions.pending(d)) == 1
+    # Still pending: the block in THIS file is still a placeholder.
+    assert len(captions.pending(d)) == 2
+
+
+def test_caption_pending_reuses_a_cached_caption_without_a_vision_call(monkeypatch):
+    """The other half: reuse must skip the CALL, and still do the WRITE."""
+    d = _corpus_with_placeholders(2)
+    todo = captions.pending(d)
+    cache = captions.CaptionCache(d)
+    cache.put(todo[0][3], "a caption that was already paid for")
+
+    calls = []
+
+    def fake(path, **kwargs):
+        calls.append(path)
+        return "freshly described"
+
+    import llm
+    monkeypatch.setattr(llm, "vision_available", lambda: True)
+    monkeypatch.setattr(llm, "describe_image", fake)
+
+    res = captions.caption_pending(d, pause=0)
+
+    # One picture was cached, one was not: exactly one vision call.
+    assert len(calls) == 1, f"expected 1 vision call, made {len(calls)}"
+    assert res["reused"] == 1, res
+    assert res["captioned"] == 2, res
+    body = Path(todo[0][0]).read_text(encoding="utf-8")
+    assert "a caption that was already paid for" in body, \
+        "the cached caption was never written into the corpus"
+    assert "[picture at" not in body
 
 
 def test_pending_skips_a_metafile():
@@ -521,6 +561,79 @@ def test_pictures_from_an_archive_survive_the_temp_dir():
     written = list(Path(corpus, "images").glob("*"))
     assert len(written) == 1, "the picture died with the unpack temp dir"
     assert written[0].stat().st_size == len(PNG_1PX)
+
+
+# ---------------------------------------------------------------------------
+# 10. The header that kept saying "not captioned"
+# ---------------------------------------------------------------------------
+# The background pass filled the body with real captions and nothing ever
+# rewrote the sentence at the top of the file that said the opposite. The
+# header is the first thing the model reads, so it kept answering "the images
+# were not captioned" about a file whose images were all captioned. Measured
+# on the real deck: 29 of 52 blocks described, header unchanged.
+def test_retire_note_drops_the_claim_once_every_picture_is_described(monkeypatch):
+    d = _corpus_with_placeholders(2)
+    import llm
+    monkeypatch.setattr(llm, "vision_available", lambda: True)
+    monkeypatch.setattr(llm, "describe_image", lambda p, **k: "described")
+
+    md = next(Path(d).glob("*.md"))
+    assert "vision captioning was not run" in md.read_text(encoding="utf-8")
+
+    captions.caption_pending(d, pause=0)
+
+    text = md.read_text(encoding="utf-8")
+    assert "vision captioning was not run" not in text, \
+        "the header still claims the images were not captioned"
+    assert "Incomplete:" not in text, \
+        "an empty Incomplete: section reads as a truncation that never happened"
+    assert "described" in text
+
+
+def test_retire_note_keeps_the_claim_while_a_picture_is_undescribed():
+    """A failed picture means the claim is still true. Do not lie."""
+    d = _corpus_with_placeholders(1)
+    md = next(Path(d).glob("*.md"))
+    assert captions.retire_incomplete_note(str(md)) is False
+    assert "vision captioning was not run" in md.read_text(encoding="utf-8")
+
+
+def test_retire_note_ignores_a_metafile_it_can_never_caption(monkeypatch):
+    """One vector metafile must not hold the header hostage forever.
+
+    This was the second half of the bug: the first version counted every
+    placeholder, so a single EMF -- which the vision endpoint will never
+    accept, and whose placeholder says so in its own words -- kept the file
+    marked incomplete for good.
+    """
+    d = tempfile.mkdtemp()
+    doc = _doc_with_images(1, ext="", blob=EMF_HEAD * 100)
+    ingest.see(doc, d, caption=False)
+    ingest.write_text_corpus([doc], d)
+    md = next(Path(d).glob("*.md"))
+    assert "[picture at" in md.read_text(encoding="utf-8")
+    assert captions.retire_incomplete_note(str(md)) is True
+    assert "vision captioning was not run" not in md.read_text(encoding="utf-8")
+
+
+def test_retire_note_keeps_a_refusal_it_did_not_address():
+    """A skipped archive member is still skipped after captioning."""
+    d = tempfile.mkdtemp()
+    doc = ingest.Document(source_path="/tmp/x.pptx")
+    doc.kind = "pptx"
+    doc.refusals = ["28 picture(s) skipped (cap 24 images per document)",
+                    "vision captioning was not run for this file"]
+    doc.blocks.append(("slide 1", "text"))
+    ingest.write_text_corpus([doc], d)
+    md = next(Path(d).glob("*.md"))
+
+    assert captions.retire_incomplete_note(str(md)) is True
+    text = md.read_text(encoding="utf-8")
+    assert "vision captioning was not run" not in text
+    assert "28 picture(s) skipped" in text, \
+        "a refusal about the image cap was never fixed by captioning"
+    assert "Incomplete:" in text, \
+        "the heading must stay while another refusal is still listed"
 
 
 if __name__ == "__main__":
