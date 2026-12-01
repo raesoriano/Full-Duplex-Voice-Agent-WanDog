@@ -296,6 +296,77 @@ uses for charts and equations — is saved without a fake extension and its
 placeholder says plainly that it cannot be described. It is never offered to
 `caption_image`, because that call could only fail.
 
+### The picture cap, and why 24 was wrong
+
+`MAX_IMAGES_PER_DOC` defaults to 60. It was 24, and that number was the reason a
+38-slide deck kept reading as "the images are still not ingested" after the
+parser had been fixed to find them.
+
+The cap is applied in **slide order**, so when it bites it does not thin a deck
+— it cuts the tail off. Measured on the ME4 deck: 38 slides, 34 of them carrying
+a picture, 52 pictures over the 2,048-byte floor. At 24, every picture on slides
+**23 through 38** was dropped, so fifteen slides went from "has a figure" to "no
+figure" with nothing in the text to show it. All 52 were found; 28 were then
+thrown away.
+
+| | cap 24 | cap 60 |
+|---|---|---|
+| pictures recorded | 24 | 52 |
+| slides with a picture but no record | 15 | 0 |
+| files written to `uploads/images/` | 24 | 52 |
+| corpus chars | 14,377 | 23,371 |
+
+The cost of raising it is paid only by the vision pass, which is off during an
+upload anyway, so a fast ingest is unaffected and a captioning run now sees the
+whole deck instead of its first 24 pictures. Raise it further for a deck of
+screenshots with `WANDOG_INGEST_MAX_IMAGES`.
+
+A cap that does bite now says so **in the corpus file**, not only in doctor
+output. `doc.refusals` was always populated — "28 picture(s) skipped (cap 24
+images per document)" — but `write_text_corpus` never wrote it, and the corpus
+`.md` is the only thing `local_search` indexes and the only thing the model
+reads. So the model was told a 38-slide deck had 24 pictures and nothing told it
+the number had been cut. The corpus now carries an `Incomplete:` header above
+the first block listing every refusal.
+
+### Speaker notes are read from the part, not the text frame
+
+`slide.notes_slide.notes_text_frame` is a python-pptx convenience that returns
+the text of one placeholder, and that placeholder is exactly where PowerPoint
+puts the two things python-pptx will not descend into:
+
+- `mc:AlternateContent` — an equation written once for a modern reader and once
+  as a fallback picture. python-pptx sees neither branch.
+- `m:oMath` — OMML, the equation format. Its runs are `m:t`, not `a:t`, so a
+  text-frame walk returns the words around the equation and drops the equation.
+
+Measured on the ME4 deck: 15 slides carry notes, and `notes_text_frame` returned
+text for **one** of them — 373 characters in total. Walking the notes part for
+`a:t` and `m:t` gives **2,440 characters** and 14 of the 15 slides. A lecturer's
+notes are usually the plain-language version of the slide, which is what a
+question actually gets answered from, so losing them made every "explain slide
+N" question answerable only from the bullet points.
+
+The same OMML gap was in `_pptx_paragraphs`, which is what reads the **slide**
+body — so equations on the slides were being dropped too, leaving sentences like
+"Solve for  in" with a hole in them.
+
+### A repeated picture does not take the slide's locator
+
+A picture shown on several slides is stored once and given a short pointer block
+on each repeat, so a question about slide 22 finds something. That pointer used
+to be written under the slide's own name — `## slide 22` — which is also the
+heading of the slide-22 text block. The corpus then held two `## slide 22`
+sections, and on a slide with no text of its own the pointer was the only thing
+under the name, so a question about that slide retrieved a sentence saying the
+answer was somewhere else. The pointer is now `## slide 22 picture`, which
+cannot collide with a text block.
+
+`see()` is also idempotent now. `ingest_file` calls it, and a caller that wants
+captions after the fact calls it again on the same Document; running it twice
+appended every block a second time, so a two-slide deck came back with each
+locator present twice.
+
 ### A dense picture needs the retry, not a bigger budget
 
 The vision role runs with thinking on, and a thinking model bills its reasoning

@@ -140,7 +140,22 @@ MAX_COMPRESSION_RATIO = float(os.environ.get("WANDOG_INGEST_MAX_RATIO", "200"))
 MAX_ARCHIVE_DEPTH = 3
 # Images per document that get a vision caption. A deck with 200 screenshots
 # would otherwise cost 200 cloud calls (§11: "cap images per document").
-MAX_IMAGES_PER_DOC = int(os.environ.get("WANDOG_INGEST_MAX_IMAGES", "24"))
+#
+# 60, not 24, and the difference is not a matter of taste. The cap is applied
+# in slide order, so when it bites it does not thin a deck evenly -- it cuts
+# the tail off. Measured on the ME4 deck (38 slides, 34 of them carrying a
+# picture, 52 pictures over the 2048-byte floor): at 24 the pictures of slides
+# 23 through 38 were dropped entirely, so 15 slides went from "has a figure"
+# to "no figure" with no gap in the text to show it. That is the reported bug
+# -- "the images are still not ingested" -- and it was arithmetic, not parsing:
+# every one of the 52 was found, and 28 were then thrown away.
+#
+# 60 clears the ME4 deck with room to spare. The cost of raising it is paid
+# only by the vision pass, which is off by default (WANDOG_INGEST_CAPTION_
+# UPLOADS=0), so a fast ingest is unaffected; a captioning run now sees the
+# whole deck instead of its first 24 pictures. Raise further for a deck of
+# screenshots: WANDOG_INGEST_MAX_IMAGES.
+MAX_IMAGES_PER_DOC = int(os.environ.get("WANDOG_INGEST_MAX_IMAGES", "60"))
 # A picture smaller than this is a bullet, a rule or a spacer, not a figure.
 # Named because four extractors each had their own copy of the number 2048.
 MIN_IMAGE_BYTES = 2048
@@ -623,6 +638,11 @@ def _extract_docx(doc: Document, path: str, want_images: bool) -> None:
 NS_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 NS_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 NS_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+# OMML -- the equation format. Its runs are ``m:t``, not ``a:t``, so a walk that
+# only collects ``a:t`` returns the words around an equation and drops the
+# equation. On the ME4 deck that was 10 of the 15 notes slides and every
+# formula on them, which is the worst possible content to lose in a maths deck.
+NS_M = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 
 # Namespace URIs, not the ``pptx.oxml.ns`` helpers, so a picture can be found
 # in a deck without importing the namespace module at parse time. ``qn()`` from
@@ -662,17 +682,55 @@ def _pptx_paragraphs(root, ns):
     never visits. Both branches of an AlternateContent are read, and identical
     lines are dropped, because Choice and Fallback normally carry the same
     text and a doubled slide reads badly in a chunk.
+
+    Equations are read too. An OMML run is ``m:t`` inside ``m:oMath``, and a
+    walk that collects only ``a:t`` returns the sentence with a hole in it --
+    "Solve for  in" -- which reads as a parser that gave up rather than as a
+    formula that was dropped. Both are collected here, in document order, so
+    an inline equation lands between the words that surround it.
     """
     seen = set()
     out = []
     for para in root.iter(ns["a"] + "p"):
-        text = "".join(t.text or "" for t in para.iter(ns["a"] + "t"))
+        text = "".join(
+            t.text or ""
+            for t in para.iter(ns["a"] + "t", NS_M + "t")
+        )
         text = text.strip()
         if not text or text in seen:
             continue
         seen.add(text)
         out.append(text)
     return out
+
+
+def _pptx_notes(part, ns) -> str:
+    """The speaker notes of one slide, read from the notes part's XML.
+
+    The body fix in ``_pptx_slide_xml`` was never applied here, and the cost
+    was almost the whole notes layer. ``slide.notes_slide.notes_text_frame``
+    is a python-pptx convenience that returns the text of ONE placeholder --
+    the notes body -- and that placeholder is exactly where PowerPoint puts
+    the two things python-pptx will not descend into:
+
+      * ``mc:AlternateContent`` -- an equation written once for a modern
+        reader and once as a fallback picture. python-pptx sees neither
+        branch, so the placeholder reads as empty.
+      * ``m:oMath`` -- OMML, the equation format. Its runs are ``m:t``, not
+        ``a:t``, so a text-frame walk returns the words around the equation
+        and silently drops the equation.
+
+    Measured on the ME4 deck: 15 slides carry notes, and ``notes_text_frame``
+    returned text for exactly ONE of them -- 373 characters in total. Walking
+    the part for ``a:t`` gives 2,440 characters, and 14 of the 15 slides come
+    back. A lecturer's notes are usually the plain-language version of the
+    slide, which is what a question actually gets answered from, so losing
+    them made every "explain slide N" question answerable only from the
+    bullet points.
+    """
+    paras = _pptx_paragraphs(part._element, ns)
+    rows = _pptx_tables(part._element, ns)
+    return _clean("\n".join(paras + rows))
 
 
 def _pptx_tables(root, ns):
@@ -815,12 +873,14 @@ def _extract_pptx(doc: Document, path: str, want_images: bool) -> None:
 
         # Speaker notes: same slide locator, separate block, so a citation can
         # say "slide 7" without the answer having to say which half it came from.
+        # Read from the notes part's XML, not from notes_text_frame -- see
+        # _pptx_notes, which recovers 14 of the ME4 deck's 15 notes slides where
+        # the convenience property returned one.
         try:
-            notes_slide = slide.notes_slide
-            tf = notes_slide.notes_text_frame if notes_slide is not None else None
-            notes = _clean(tf.text) if tf is not None else ""
-        except Exception:
+            notes = _pptx_notes(slide.notes_slide.part, ns) if slide.has_notes_slide else ""
+        except Exception as exc:
             notes = ""
+            doc.refusals.append(f"slide {i} notes: {type(exc).__name__}: {exc}")
         if notes:
             doc.blocks.append((f"slide {i} notes", notes))
 
@@ -1439,6 +1499,22 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
         return
     import llm
 
+    # Idempotent. ingest_file calls see(), and a caller that wants captions
+    # after the fact calls it again on the same Document; running it twice
+    # appended every block a second time. Measured: a 2-slide deck came back
+    # with ('slide 1/img 1', ...) and ('slide 2 picture', ...) each present
+    # twice, so the corpus carried a doubled pointer section and local_search
+    # ranked the same sentence against itself. A second run has to REPLACE
+    # what the first one wrote, not add to it -- so the index of the first
+    # block written by the previous run is remembered, and everything from
+    # there on is this pass's to rewrite.
+    if doc.meta.get("_seen_at") is not None:
+        doc.blocks = doc.blocks[: doc.meta["_seen_at"]]
+        for img in doc.images:
+            img.pop("ocr_chars", None)
+            img.pop("caption_chars", None)
+    doc.meta["_seen_at"] = len(doc.blocks)
+
     have_vision = False
     vision_note = ""
     if caption:
@@ -1557,10 +1633,20 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
     # slide's locator. A question about slide 22 then found nothing, because
     # nothing in the corpus said slide 22 had a figure on it. One short block
     # per repeat, pointing at the locator that holds the text.
+    #
+    # The locator must not be the slide's own name. It used to be: a repeat on
+    # slide 5 was written as ``## slide 5``, which is also the heading of the
+    # slide-5 text block. The corpus then held TWO ``## slide 5`` sections, the
+    # second containing only the pointer. Measured on the ME4 deck: slides 5,
+    # 13, 17, 18, 22 and 26 each had a duplicated heading, and on 13/17/18/22/26
+    # -- slides that carry no text of their own -- the pointer was the only
+    # thing under the name, so a question about that slide retrieved a sentence
+    # saying the answer was somewhere else. ``slide N picture`` cannot collide
+    # with a text block, because a text block's locator is ``slide N``.
     for img in doc.images:
         for other in img.get("also_at") or []:
             doc.blocks.append((
-                other,
+                f"{other} picture",
                 f"[the picture on {other} is the one described under "
                 f"{img.get('locator', 'an earlier slide')}]"))
 
@@ -1943,6 +2029,21 @@ def write_text_corpus(docs: Iterable[Document], dest_dir: str,
         # meta["origin"] set and a corpus file with no trace of it.
         if doc.meta.get("origin"):
             lines.append(f"Origin: {doc.meta['origin']}")
+        # What the parser could not do, written where the model will read it.
+        #
+        # doc.refusals already held the sentences -- "28 picture(s) skipped
+        # (cap 24 images per document)", "vision captioning was not run" -- but
+        # they were only ever shown in doctor output and the dashboard. The
+        # corpus file, which is the ONLY thing local_search indexes and the only
+        # thing the model reads, carried no trace of them. So the model was told
+        # a 38-slide deck had 24 pictures and nothing told it the number had been
+        # cut, which is why "the images are still not ingested" kept coming back
+        # as a parser question when the parser had found all 52.
+        if doc.refusals:
+            lines.append("")
+            lines.append("Incomplete: this file was only partly read.")
+            for r in doc.refusals:
+                lines.append(f"- {r}")
         lines.append("")
         for loc, text in doc.blocks:
             if loc:

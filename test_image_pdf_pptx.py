@@ -490,9 +490,17 @@ def test_repeated_picture_pointer() -> None:
         # see() turns that into a block, so the second slide is findable.
         ingest.see(doc, str(d), caption=False)
         blocks = [loc for loc, _t in doc.blocks]
+        # The pointer's locator is "slide 2 picture", NOT "slide 2". A slide
+        # that carries no text of its own has its locator "slide 2" free, and
+        # the old code took it -- so the corpus held two "## slide 2" sections,
+        # the second one a sentence saying the answer was elsewhere. On the ME4
+        # deck that hit slides 5, 13, 17, 18, 22 and 26. The pointer has to be
+        # addressable without colliding with the slide's own heading.
         check("slide 2 gets a block pointing at the picture",
-              "slide 2" in blocks, blocks)
-        pointer = next((t for l, t in doc.blocks if l == "slide 2"), "")
+              "slide 2 picture" in blocks, blocks)
+        check("the pointer does not steal the slide's own locator",
+              "slide 2" not in blocks, blocks)
+        pointer = next((t for l, t in doc.blocks if l == "slide 2 picture"), "")
         check("the pointer names the locator that holds the text",
               "slide 1" in pointer, pointer)
 
