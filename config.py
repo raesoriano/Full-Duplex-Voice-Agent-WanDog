@@ -50,7 +50,12 @@ SESSION_WORK_DIR = (SESSION_DIR / "work") if SESSION_DIR is not None else None
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
-PIPER_VOICE_DIR = Path(os.environ.get("WANDOG_PIPER_DIR", "/home/raesoriano/.piper"))
+PIPER_VOICE_DIR = Path(os.environ.get(
+    "WANDOG_PIPER_DIR", str(Path.home() / ".piper")))
+# Path.home(), not a literal "/home/<author>/.piper": the literal made every
+# process whose HOME is not that one crash inside build_pipeline, because
+# PiperTTSService mkdirs this directory. It is created on demand, so a fresh
+# machine (or a CI runner) simply downloads the voice on first use.
 # Ryan (US English, medium quality). The ONNX model + its .onnx.json config
 # live in PIPER_VOICE_DIR; PiperTTSService downloads them on first use if they
 # are missing. 61 MB -- see "The TTS voice is Piper Ryan" in WanDog-Notes.md.
@@ -376,7 +381,29 @@ LLM_THINKING = os.environ.get("ONIT_LLM_THINKING", "0") == "1"
 # safeguards -- the AST command allowlist, the approval gate, and the
 # DATA_PATH file jail -- all live INSIDE those spawned server processes, so
 # WanDog inherits them for free without re-implementing any of it.
-ONIT_REPO = os.environ.get("ONIT_REPO", "/home/raesoriano/onit")
+def _default_onit_repo() -> str:
+    """Where OnIt most likely lives, without hardcoding one person's home.
+
+    Order:
+      1. ``$ONIT_REPO`` -- the caller's explicit answer, always wins.
+      2. a sibling ``onit/`` next to this repo -- the layout a developer who
+         cloned both ends up with, and what CI produces.
+      3. ``~/onit`` -- the layout ``onit setup`` uses on a single-user box.
+
+    The old value was the literal ``/home/raesoriano/onit``. On any other
+    machine that path either does not exist (so the tool bridge silently
+    starts with no tools) or, worse, exists and belongs to somebody else.
+    """
+    explicit = os.environ.get("ONIT_REPO")
+    if explicit:
+        return explicit
+    sibling = Path(__file__).resolve().parent.parent / "onit"
+    if sibling.is_dir():
+        return str(sibling)
+    return str(Path.home() / "onit")
+
+
+ONIT_REPO = _default_onit_repo()
 ONIT_PYTHON = os.environ.get(
     "ONIT_PYTHON", os.path.join(ONIT_REPO, ".venv", "bin", "python")
 )

@@ -36,10 +36,25 @@ from pipecat.utils.string import TextPartForConcatenation
 import agent
 
 
+def _fake_transports():
+    """A mic/speaker stand-in, so this test does not need a sound card.
+
+    Without it build_pipeline opens a real PyAudio device (agent.py:1148) and
+    the suite dies with "OSError: [Errno -9999] Unanticipated host error" on
+    any machine with no audio -- a CI runner, a container, a laptop with the
+    headset unplugged. Nothing here asserts anything about audio; the subject
+    is the two aggregators sharing one LLMContext, which is built before the
+    transport is touched.
+    """
+    from test_endtoend_answer import FakeTransport
+    return (FakeTransport(), FakeTransport())
+
+
 def test_shared_context():
     """The real pipeline's two aggregators must share one LLMContext."""
     print("\n=== TEST 1: user and assistant aggregators share one context ===")
-    pipeline, *_ = agent.build_pipeline(api_key="dummy", bridge=None, bus=None)
+    pipeline, *_ = agent.build_pipeline(
+        api_key="dummy", bridge=None, bus=None, transports=_fake_transports())
 
     user_agg = next((s for s in pipeline.processors if isinstance(s, LLMUserAggregator)), None)
     asst_agg = next((s for s in pipeline.processors if isinstance(s, LLMAssistantAggregator)), None)
@@ -66,7 +81,8 @@ async def test_turn_sequence():
     is the assistant aggregator's real path for committing its reply.
     """
     print("\n=== TEST 2: what the LLM actually receives on each turn ===")
-    pipeline, *_ = agent.build_pipeline(api_key="dummy", bridge=None, bus=None)
+    pipeline, *_ = agent.build_pipeline(
+        api_key="dummy", bridge=None, bus=None, transports=_fake_transports())
 
     user_agg = next(s for s in pipeline.processors if isinstance(s, LLMUserAggregator))
     asst_agg = next(s for s in pipeline.processors if isinstance(s, LLMAssistantAggregator))
