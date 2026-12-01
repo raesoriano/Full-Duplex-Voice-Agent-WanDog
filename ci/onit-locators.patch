@@ -1,0 +1,215 @@
+diff --git a/src/mcp/servers/tasks/local/search/toolkit.py b/src/mcp/servers/tasks/local/search/toolkit.py
+index c512f43..fb8a665 100644
+--- a/src/mcp/servers/tasks/local/search/toolkit.py
++++ b/src/mcp/servers/tasks/local/search/toolkit.py
+@@ -67,6 +67,13 @@ DEFAULT_CHUNK_SIZE = 1600         # characters per chunk
+ DEFAULT_CHUNK_OVERLAP = 200       # character overlap between chunks
+ 
+ NAME_LABEL_WEIGHT = 1.0           # weight of the filename/folder field in BM25
++# The locator ('page 12', 'slide 32', 'sheet Bisection') is scored as its own
++# field, at a lower weight than the filename: a question can legitimately ask
++# where something is ('which sheet has the tolerance?'), and before this the
++# locator was not searchable at all -- it reached the model but never the
++# ranking. Lower, because 'page' and 'slide' are in every locator in the
++# corpus and carry almost no signal on their own.
++LOCATION_WEIGHT = 0.5             # weight of the locator field in BM25
+ MAX_CHUNKS_PER_FILE = 2           # chunks one document may fill in a result page
+ DOCUMENT_OPENING_CHARS = 700      # opening excerpt returned per document
+ MAX_DOCUMENT_SUMMARIES = 6        # documents described in one result page
+@@ -86,23 +93,65 @@ def cap_per_file(ordered: List[Any], top_k: int,
+     Items past a document's cap are not dropped, only deferred: if there are
+     not enough distinct documents to fill top_k, they backfill in rank order,
+     so a corpus where one file genuinely holds every match still returns a
+-    full page.
++    full page. A deferred chunk also displaces a kept one when it scores
++    higher (``_displace_weaker``), which is what stops the cap from preferring
++    an unrelated document's weak match over the right page of the right file.
+     """
+-    kept: List[Any] = []
+-    overflow: List[Any] = []
+-    counts: Dict[str, int] = {}
++    kept = []
++    overflow = []
++    counts = {}
+     for item in ordered:
+         path = file_of(item)
+         if counts.get(path, 0) < MAX_CHUNKS_PER_FILE:
+             counts[path] = counts.get(path, 0) + 1
+             kept.append(item)
+-            if len(kept) == top_k:
+-                return kept
+         else:
+             overflow.append(item)
++    if kept and overflow:
++        kept = _displace_weaker(kept, overflow, file_of)
++    kept = kept[:top_k]
+     return kept + overflow[:top_k - len(kept)]
+ 
+ 
++def _score_of(item) -> float:
++    """The ranking score carried alongside a chunk index."""
++    try:
++        return float(item[1])
++    except (TypeError, IndexError, ValueError):
++        return 0.0
++
++
++def _displace_weaker(kept, overflow, file_of):
++    """Swap a capped-but-stronger chunk in for a weaker one from another file.
++
++    ``kept`` and ``overflow`` are both in descending score order. Walking the
++    overflow from the top: if a chunk outranks the weakest kept chunk that
++    comes from a different document, the swap makes the page strictly more
++    relevant while still holding one document to its share.
++
++    A chunk is only ever replaced by a better-scoring one from a different
++    file, so the loop terminates and the page stays ordered.
++    """
++    kept = list(kept)
++    for candidate in overflow:
++        cand_path = file_of(candidate)
++        cand_score = _score_of(candidate)
++        weakest = None
++        for i, item in enumerate(kept):
++            if file_of(item) == cand_path:
++                continue
++            if weakest is None or _score_of(item) < _score_of(kept[weakest]):
++                weakest = i
++        if weakest is None:
++            continue
++        if cand_score <= _score_of(kept[weakest]):
++            break
++        kept[weakest] = candidate
++        kept.sort(key=_score_of, reverse=True)
++    return kept
++
++
++
+ def file_content_hash(file_path: str, block_size: int = 1 << 20) -> str:
+     """Hash of the file's bytes — an identity that does not depend on where
+     the file lives. Two copies of the same document (the shared corpus file
+@@ -195,10 +244,85 @@ def _parse_xlsx(file_path: str) -> List[Tuple[str, str]]:
+     return blocks
+ 
+ 
++_HEADING_RE = re.compile(r'^##[ \t]+(.+?)[ \t]*$')
++
++
++def _split_on_headings(content: str) -> List[Tuple[str, str]]:
++    """Split markdown on ``## heading`` lines into (heading, body) blocks.
++
++    Why this exists: ME4's ingest writes parsed documents as markdown whose
++    ``##`` headings ARE the locators -- ``## page 12``, ``## slide 7``,
++    ``## sheet Bisection``. Returning the whole file as one block threw those
++    away, so every ``local_search`` hit came back with ``location: ""`` and a
++    docs-mode answer could not cite where it came from. Splitting here means
++    the locator survives into the chunk metadata, and each heading becomes its
++    own chunk, which also fixes retrieval: a 3000-character deck used to be one
++    undifferentiated chunk, so a fact on slide 32 could not outrank slide 11.
++
++    A file with no ``##`` headings is unchanged -- one ``("", text)`` block --
++    so plain .txt and .md notes behave exactly as before. Headings inside
++    fenced code blocks are ignored, because a shell comment is not a locator.
++    """
++    blocks: List[Tuple[str, str]] = []
++    heading = ""
++    buf: List[str] = []
++    in_fence = False
++
++    def flush() -> None:
++        body = "\n".join(buf).strip()
++        if body or heading:
++            blocks.append((heading, body))
++
++    for line in content.splitlines():
++        stripped = line.lstrip()
++        if stripped.startswith('```') or stripped.startswith('~~~'):
++            in_fence = not in_fence
++        match = None if in_fence else _HEADING_RE.match(line)
++        if match:
++            flush()
++            heading = match.group(1).strip()
++            buf = []
++        else:
++            buf.append(line)
++    flush()
++    blocks = [(loc, text) for loc, text in blocks if text or loc]
++
++    # A preamble -- everything before the first heading -- is ingest's header:
++    # the title, the source path, and the file type. It is the same boilerplate
++    # for every document in a corpus, and left as its own block it became a
++    # chunk that matched on the path tokens and outranked the content. Fold it
++    # into the first real block instead: the title stays at the top of the
++    # document, and no chunk exists whose whole content is metadata.
++    if len(blocks) > 1 and blocks[0][0] == "":
++        preamble = _strip_ingest_metadata(blocks[0][1])
++        first_loc, first_text = blocks[1]
++        merged = (preamble + "\n\n" + first_text).strip() if first_text else preamble
++        return [(first_loc, merged)] + blocks[2:]
++    return blocks
++
++
++# Lines ingest writes above the parsed body that describe the FILE rather than
++# its contents. They are provenance for the dashboard, not searchable text: an
++# absolute path puts every directory and filename token into a chunk, and the
++# filename already reaches BM25 through the name_label field.
++_INGEST_METADATA = re.compile(r"^(?:Source|Type|Archive):[ \t]*.*$", re.M)
++
++
++def _strip_ingest_metadata(preamble: str) -> str:
++    """Drop the Source/Type/Archive lines, keep the title."""
++    return _INGEST_METADATA.sub("", preamble).strip()
++
++
+ def _parse_text(file_path: str) -> List[Tuple[str, str]]:
+     with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
+         content = f.read().strip()
+-    return [("", content)] if content else []
++    if not content:
++        return []
++    if Path(file_path).suffix.lower() in ('.md', '.markdown'):
++        blocks = _split_on_headings(content)
++        if any(loc for loc, _ in blocks):
++            return blocks
++    return [("", content)]
+ 
+ 
+ # =============================================================================
+@@ -437,6 +561,7 @@ class LocalSearchIndex:
+         # signals these fields need rebuilding.
+         self._bm25: Optional[BM25] = None
+         self._bm25_label: Optional[BM25] = None
++        self._bm25_location: Optional[BM25] = None
+         self._leading: Optional[Dict[str, int]] = None
+         self.load()
+ 
+@@ -471,6 +596,8 @@ class LocalSearchIndex:
+             if "name_label" not in chunk:
+                 chunk["name_label"] = _name_label(chunk["path"])
+         self._bm25 = None
++        self._bm25_label = None
++        self._bm25_location = None
+         self._leading = None
+ 
+     def save(self) -> None:
+@@ -792,12 +919,17 @@ class LocalSearchIndex:
+             self._bm25 = BM25([tokenize(c["text"]) for c in self.chunks])
+             self._bm25_label = BM25(
+                 [tokenize(c.get("name_label", "")) for c in self.chunks])
++            self._bm25_location = BM25(
++                [tokenize(c.get("location", "")) for c in self.chunks])
+         query_tokens = tokenize(query)
+         text_scores = self._bm25.scores(query_tokens)
+         label_scores = self._bm25_label.scores(query_tokens)
+-        ranking = [(i, t + NAME_LABEL_WEIGHT * l)
+-                   for i, (t, l) in enumerate(zip(text_scores, label_scores))
+-                   if t + NAME_LABEL_WEIGHT * l > 0]
++        location_scores = self._bm25_location.scores(query_tokens)
++        ranking = [
++            (i, t + NAME_LABEL_WEIGHT * l + LOCATION_WEIGHT * loc)
++            for i, (t, l, loc) in enumerate(
++                zip(text_scores, label_scores, location_scores))
++            if t + NAME_LABEL_WEIGHT * l + LOCATION_WEIGHT * loc > 0]
+         ranking.sort(key=lambda item: -item[1])
+         return ranking
+ 

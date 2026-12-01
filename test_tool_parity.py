@@ -14,9 +14,9 @@ Run: .venv/bin/python test_tool_parity.py
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import os
-import re
 import sys
 
 import config
@@ -33,14 +33,56 @@ EXPECTED = {
 }
 
 
-def scrape_onit_tools() -> set[str]:
-    """Read the @mcp.tool names out of OnIt's source, as an independent check."""
-    src = os.path.join(config.ONIT_REPO, "src", "mcp", "servers", "tasks", "tools",
-                       "mcp_server.py")
-    if not os.path.exists(src):
+# OnIt renamed its package from src/ to onit/ (commit 7a5dfd5), so a checkout
+# of either era is a valid ONIT_REPO. Both are tried.
+_SOURCE_CANDIDATES = (
+    ("src", "mcp", "servers", "tasks", "tools", "mcp_server.py"),
+    ("onit", "mcp", "servers", "tasks", "tools", "mcp_server.py"),
+)
+
+
+def _source_path() -> str:
+    """The task-tools server source in this checkout, or an empty string."""
+    for parts in _SOURCE_CANDIDATES:
+        path = os.path.join(config.ONIT_REPO, *parts)
+        if os.path.exists(path):
+            return path
+    return ""
+
+
+def scrape_onit_tools() -> set:
+    """Read the @mcp.tool names out of OnIt's source, as an independent check.
+
+    Parsed with ``ast``, not a regex. The regex this replaced matched only two
+    of the server's fourteen tools: half the ``@mcp.tool`` decorators sit
+    INSIDE functions (registered conditionally, behind a profile check), so the
+    ``def`` that follows them is indented and a line-anchored pattern never saw
+    it. Two consequences, both bad:
+
+      * in a ``src/``-layout checkout the scrape returned 2, which is non-empty,
+        so the ``from_src != EXPECTED`` comparison ran and failed on the twelve
+        tools the regex could not see;
+      * in an ``onit/``-layout checkout the file was not found at all, so the
+        scrape returned ``set()``, the comparison was skipped by the ``if
+        from_src`` guard, and the check passed VACUOUSLY.
+
+    A check that silently stops checking is worse than no check, so the caller
+    now reports a missing source instead of this function swallowing it.
+    """
+    src = _source_path()
+    if not src:
         return set()
-    text = open(src, encoding="utf-8").read()
-    return set(re.findall(r"@mcp\.tool[^\n]*\n(?:async\s+)?def\s+(\w+)", text))
+    with open(src, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    found = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if isinstance(target, ast.Attribute) and target.attr == "tool":
+                found.add(node.name)
+    return found
 
 
 async def main() -> int:
@@ -55,6 +97,16 @@ async def main() -> int:
         if from_src != EXPECTED:
             print(f"  only in source : {sorted(from_src - EXPECTED)}")
             print(f"  only in expected: {sorted(EXPECTED - from_src)}")
+    else:
+        # Loud, not silent. An unreadable source used to make the comparison
+        # below a no-op, so the independent half of this check quietly
+        # disappeared while the test still printed PASS. The live half still
+        # runs (it spawns the server), so this is not a hard failure -- but the
+        # reader has to know which half they are getting.
+        print(f"WARNING: no task-tools source under {config.ONIT_REPO} "
+              f"(looked for {' and '.join(os.path.join(*p[:1]) for p in _SOURCE_CANDIDATES)}); "
+              f"the source/EXPECTED comparison is SKIPPED and only the live "
+              f"toolset is checked.")
 
     # ME4 §5 made `docs` the DEFAULT mode, and docs mode deliberately does not
     # spawn the net server -- so `search` and `get_weather` do not exist in that
