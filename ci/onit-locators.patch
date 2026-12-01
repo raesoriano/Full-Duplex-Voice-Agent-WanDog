@@ -1,5 +1,5 @@
 diff --git a/src/mcp/servers/tasks/local/search/toolkit.py b/src/mcp/servers/tasks/local/search/toolkit.py
-index c512f43..fb8a665 100644
+index c512f43..28b651d 100644
 --- a/src/mcp/servers/tasks/local/search/toolkit.py
 +++ b/src/mcp/servers/tasks/local/search/toolkit.py
 @@ -67,6 +67,13 @@ DEFAULT_CHUNK_SIZE = 1600         # characters per chunk
@@ -16,7 +16,7 @@ index c512f43..fb8a665 100644
  MAX_CHUNKS_PER_FILE = 2           # chunks one document may fill in a result page
  DOCUMENT_OPENING_CHARS = 700      # opening excerpt returned per document
  MAX_DOCUMENT_SUMMARIES = 6        # documents described in one result page
-@@ -86,23 +93,65 @@ def cap_per_file(ordered: List[Any], top_k: int,
+@@ -86,23 +93,159 @@ def cap_per_file(ordered: List[Any], top_k: int,
      Items past a document's cap are not dropped, only deferred: if there are
      not enough distinct documents to fill top_k, they backfill in rank order,
      so a corpus where one file genuinely holds every match still returns a
@@ -46,6 +46,100 @@ index c512f43..fb8a665 100644
      return kept + overflow[:top_k - len(kept)]
  
  
++
++_LOCATOR_IN_QUERY = re.compile(
++    r"\b(?:slide|page|img|image|figure|fig|problem|section|part)\s+"
++    r"(\d+)\b", re.I)
++
++# An explicit destination in a question ("slide 5", "page 12") is a key, not a
++# topical hint, so it is added as a bounded bonus the way NAME_LABEL_WEIGHT is
++# -- large enough to beat the common-word noise that every chunk shares, small
++# enough that a passage which genuinely answers the question still competes.
++LOCATOR_PROMOTE = 10.0
++
++
++_SHEET_IN_QUERY = re.compile(
++    r"\b(?:the\s+)?([a-z][a-z0-9-]*(?:[\s-][a-z0-9-]+)?)\s+sheet\b", re.I)
++
++
++_NOT_A_SHEET_NAME = frozenset({
++    "the", "a", "an", "this", "that", "each", "one", "same",
++    "other", "next", "first", "second", "third", "last", "whole",
++})
++
++def _explicit_locator(query: str) -> str:
++    """The destination a question names outright, as ``slide 5``, or ``""``.
++
++    Only a real locator counts. "What does the accuracy diagram show" names no
++    destination and must rank exactly as it did before; "what is on slide 5"
++    does, and the number alone is not enough -- "5" appears in "picture 5 of 6"
++    on other slides, so the word has to be part of the match.
++    """
++    query = query or ""
++    m = _LOCATOR_IN_QUERY.search(query)
++    if m:
++        word = m.group(0).split()[0].lower()
++        word = {"image": "img", "figure": "fig"}.get(word, word)
++        return "%s %s" % (word, m.group(1))
++    # A workbook sheet is the same kind of key as "slide 5": the question
++    # names one place and the answer lives there. The name is kept whole --
++    # the locator is "sheet Fixed-Point Iteration", not "sheet Fixed".
++    m = _SHEET_IN_QUERY.search(query)
++    if m:
++        name = m.group(1).strip().lower()
++        if name not in _NOT_A_SHEET_NAME:
++            return "sheet %s" % name
++    return ""
++
++
++def _locator_matches(loc: str, wanted: str) -> bool:
++    """Does a chunk's locator sit on the destination the question named?
++
++    Not ``loc.startswith(wanted)``: that makes "slide 5" match "slide 50",
++    which is the same class of defect as the one this promotion exists to
++    fix. A locator matches when it IS the destination, when it is the
++    destination with a qualifier in brackets ("slide 5 (picture)"), or when
++    it continues the destination after a comma or a space -- which is what
++    lets "sheet fixed-point" reach "sheet Fixed-Point Iteration, rows 9-33".
++    """
++    if not loc or not wanted:
++        return False
++    if loc == wanted:
++        return True
++    if not loc.startswith(wanted):
++        return False
++    nxt = loc[len(wanted):len(wanted) + 1]
++    return nxt in (" ", ",")
++
++
++def _promote_named_locator(ranking, chunks, wanted: str):
++    """Lift the chunks that sit on the destination a question names outright.
++
++    Measured on the ME4 deck (52 pictures, 38 slides, 105 chunks): the question
++    "what is on slide 5" put slide 5's own chunk 20th and a five-result page
++    returned slides 21, 25, 16, 29 and 38 instead. The locator field scored
++    slide 5 correctly -- it was outvoted by the words "what", "is" and "on",
++    which every picture block carries because each one opens with "On this
++    slide: <the slide's text>". That opening is what makes a caption reach its
++    slide; it is also why the words cannot be allowed to decide a question that
++    names a slide.
++
++    ``ranking`` is a list of ``(chunk_index, score)`` already in descending
++    order. The returned list is re-sorted, because a promoted chunk has to move
++    to its new place rather than keep its old one.
++    """
++    if not wanted:
++        return ranking
++    out = []
++    for idx, score in ranking:
++        loc = (chunks[idx].get("location") or "").lower()
++        if _locator_matches(loc, wanted):
++            score = score + LOCATOR_PROMOTE
++        out.append((idx, score))
++    out.sort(key=lambda item: -item[1])
++    return out
++
++
 +def _score_of(item) -> float:
 +    """The ranking score carried alongside a chunk index."""
 +    try:
@@ -88,7 +182,7 @@ index c512f43..fb8a665 100644
  def file_content_hash(file_path: str, block_size: int = 1 << 20) -> str:
      """Hash of the file's bytes — an identity that does not depend on where
      the file lives. Two copies of the same document (the shared corpus file
-@@ -195,10 +244,85 @@ def _parse_xlsx(file_path: str) -> List[Tuple[str, str]]:
+@@ -195,10 +338,85 @@ def _parse_xlsx(file_path: str) -> List[Tuple[str, str]]:
      return blocks
  
  
@@ -175,7 +269,7 @@ index c512f43..fb8a665 100644
  
  
  # =============================================================================
-@@ -437,6 +561,7 @@ class LocalSearchIndex:
+@@ -437,6 +655,7 @@ class LocalSearchIndex:
          # signals these fields need rebuilding.
          self._bm25: Optional[BM25] = None
          self._bm25_label: Optional[BM25] = None
@@ -183,7 +277,7 @@ index c512f43..fb8a665 100644
          self._leading: Optional[Dict[str, int]] = None
          self.load()
  
-@@ -471,6 +596,8 @@ class LocalSearchIndex:
+@@ -471,6 +690,8 @@ class LocalSearchIndex:
              if "name_label" not in chunk:
                  chunk["name_label"] = _name_label(chunk["path"])
          self._bm25 = None
@@ -192,7 +286,33 @@ index c512f43..fb8a665 100644
          self._leading = None
  
      def save(self) -> None:
-@@ -792,12 +919,17 @@ class LocalSearchIndex:
+@@ -746,7 +967,12 @@ class LocalSearchIndex:
+         """
+         if not ranked or self._bm25_label is None:
+             return ranked
+-        label_scores = self._bm25_label.scores(tokenize(query))
++        query_tokens = tokenize(query)
++        label_scores = self._bm25_label.scores(query_tokens)
++        text_scores = self._bm25.scores(query_tokens)
++        location_scores = (self._bm25_location.scores(query_tokens)
++                           if self._bm25_location is not None
++                           else [0.0] * len(self.chunks))
+         promoted: List[Tuple[int, float]] = []
+         seen_paths: set = set()
+         moved: set = set()
+@@ -764,7 +990,10 @@ class LocalSearchIndex:
+                     # third chunk and never shown. It stands for the document
+                     # rather than matching on its own, so it inherits the rank
+                     # the document earned.
+-                    promoted.append((opening, score))
++                    own = (text_scores[opening]
++                           + NAME_LABEL_WEIGHT * label_scores[opening]
++                           + LOCATION_WEIGHT * location_scores[opening])
++                    promoted.append((opening, own))
+                     moved.add(opening)
+             promoted.append((idx, score))
+         return promoted
+@@ -792,14 +1021,23 @@ class LocalSearchIndex:
              self._bm25 = BM25([tokenize(c["text"]) for c in self.chunks])
              self._bm25_label = BM25(
                  [tokenize(c.get("name_label", "")) for c in self.chunks])
@@ -211,5 +331,12 @@ index c512f43..fb8a665 100644
 +                zip(text_scores, label_scores, location_scores))
 +            if t + NAME_LABEL_WEIGHT * l + LOCATION_WEIGHT * loc > 0]
          ranking.sort(key=lambda item: -item[1])
-         return ranking
+-        return ranking
++        # A question that names a destination gets that destination first. See
++        # _promote_named_locator: without this, "what is on slide 5" is decided
++        # by the words every chunk shares.
++        return _promote_named_locator(ranking, self.chunks,
++                                      _explicit_locator(query))
  
+     def _dense_ranking(self, query: str) -> Optional[List[Tuple[int, float]]]:
+         embedded = [(i, c["embedding"]) for i, c in enumerate(self.chunks)

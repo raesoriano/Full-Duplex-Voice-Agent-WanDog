@@ -46,19 +46,35 @@ name: offline-tests
 #    call is made with it: every suite in this selection is offline.
 #
 # ---------------------------------------------------------------------------
-# WHY THE QA REPORT IS A SEPARATE, NON-GATING JOB
+# WHY THE QA REPORT IS A SECOND JOB, AND WHY IT NOW GATES
 # ---------------------------------------------------------------------------
 # `me4_qa/run_qa.py` grades 38 questions on retrieval, answer text and
-# verification. Answer text and verification are static and always pass;
-# retrieval depends on the search toolkit producing per-chunk LOCATORS, which
-# lives in OnIt. Against the pinned public OnIt commit that work is not there
-# (it is still uncommitted upstream), so retrieval scores 3/38 and the step
-# fails -- a real signal about OnIt, not about this repo's test suite.
+# verification. Only the first of those three is a real test:
 #
-# Gating the whole workflow on it would mean a permanently red CI that hides
-# genuine regressions in the 17-suite gate. So the report runs, uploads its
-# artifact, and does not block. Flip `continue-on-error` off once the locator
-# work is committed to OnIt and the pin is bumped.
+#   * RETRIEVAL is real, and it is what used to fail. It needs the search
+#     toolkit to produce per-chunk LOCATORS, which lives in OnIt.
+#   * ANSWER TEXT is a tautology. run_qa.py compares each case's `answer` to
+#     that same case's `must` list; both literals live in cases.py, so it
+#     reads 38/38 unless cases.py is edited to contradict itself.
+#   * VERIFY is vacuous here. With no model key the verdict call returns
+#     HTTP 401 ("ModelUnavailable") and verify.py fails OPEN, so verify_ok is
+#     always true. 22 of 38 rows reported exactly that.
+#
+# So this job is really "retrieval over the real ME4 corpus", which is worth
+# gating: test_retrieval.py checks the same machinery on synthetic decks, and
+# this checks it on the actual workbook, deck and PDF.
+#
+# It used to carry `continue-on-error: true`, because retrieval scored 3/38
+# against the pinned public OnIt -- the locator work was uncommitted upstream.
+# That produced the worst of both outcomes: the workflow run reported SUCCESS
+# while this job's check-run reported FAILURE, so the commit showed "1 of 2
+# checks failed" on a green run. GitHub has no "expected failure" state for a
+# job-level continue-on-error; it renders red (community discussion #15452).
+#
+# The locator work is now in ci/onit-locators.patch, so the job passes 38/38
+# and the suppression is gone. If it ever needs to be non-gating again, put
+# `continue-on-error` on the STEP, not the job, and add `|| true` -- a failed
+# step under a continue-on-error job still marks the job failed.
 # ---------------------------------------------------------------------------
 
 on:
@@ -138,10 +154,9 @@ jobs:
         run: python -m pytest -m "not hardware and not network" -q
 
   qa-report:
-    name: ME4 sample questions (report, does not gate)
+    name: ME4 sample questions (retrieval, gating)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    continue-on-error: true
     needs: offline
 
     steps:

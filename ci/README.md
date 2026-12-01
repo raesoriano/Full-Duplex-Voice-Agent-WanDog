@@ -12,11 +12,11 @@ seventeen suites do not merely *use* OnIt, they assert properties of it:
 
 ## Why a patch file exists at all
 
-The locator work in `test_retrieval.py` (heading split, `LOCATION_WEIGHT`, the
-locator BM25 field) is **not in any public OnIt commit**. It lives in an
-uncommitted working tree. Against the public pin, `test_retrieval.py` fails on
-twelve assertions that are all the same assertion: every chunk comes back with
-`location: ""`.
+The locator and ranking work that `test_retrieval.py` and `me4_qa/run_qa.py`
+depend on is **not in any public OnIt commit**. It lives in an uncommitted
+working tree. Against the public pin, every chunk comes back with
+`location: ""` and `test_retrieval.py` fails on twelve assertions that are all
+the same assertion.
 
 That is a true statement about public OnIt and a false one about this repo, so
 CI applies the patch rather than skipping the suite or deleting the assertions.
@@ -43,10 +43,48 @@ bump** — the `-m` target and the `toolkit.py` path in `test_retrieval.py` and
 - a `location` field in the BM25 index, weighted `LOCATION_WEIGHT = 0.5`
 - `## heading` lines become locators instead of being folded into the body
 - `cap_per_file` displaces a weaker kept chunk with a stronger deferred one
+- `_promote_named_locator` treats an explicit destination in the question
+  (`slide 5`, `page 12`, `figure 4`) as a key rather than a topical hint
+- `_explicit_locator` also reads a **sheet name** (`the Bisection sheet`) as
+  that same kind of key
+- `_locator_matches` is a boundary match, so `slide 5` does not match `slide 50`
+- a promoted document opening carries **its own** score, instead of inheriting
+  the score of the chunk that earned the document its rank
+- `LOCATOR_PROMOTE = 10.0`, not 6.0
 
 It applies cleanly to `11a70a2` (`git apply --check` verified) and **not** to
 `85d8163` — the toolkit changed between them. The job therefore checks out
 `11a70a2` when the patch is applied.
+
+### The last three entries, and the measurement behind them
+
+`me4_qa/run_qa.py` scores 36/38 before them and 38/38 after, on the 169-chunk
+corpus the CI job builds. Both failures were retrieval, and both had a distinct
+cause:
+
+**Q13 — "Which of the Fixed-Point sheet's three problems fails to converge?"**
+The promoted opening was appended *before* the chunk whose score it borrowed,
+so on a tie it won. The deck's opening chunk is 48 characters
+(`# 02 Roots of Equations.pptx` / `Roots of Equations`); it tied at 33.861 with
+slide 28's convergence passage and took the slot. Scoring the opening on its
+own text moves it to where it belongs.
+
+**Q10 — "What tolerance and iteration cap do the Bisection sheet's tables use?"**
+The deck's four method slides say "Set the tolerance and maximum iterations" and
+contain no numbers; the workbook's Bisection sheet holds `tol 0.001` and
+`max_iter 1000000`. BM25 ranked the deck slides first because they repeat the
+question's words. The sheet name is the key, and `LOCATOR_PROMOTE` decides
+whether it wins. Measured margin for the named sheet against the top-3 cut:
+
+| LOCATOR_PROMOTE | 169-chunk CI corpus | 395-chunk local corpus |
+| --------------- | ------------------- | ---------------------- |
+| 6.0 | −0.262 fail | (not run) |
+| 8.0 | +1.610 pass | −0.432 **fail** |
+| 10.0 | +3.610 pass | +1.387 pass |
+| 12.0 | +5.610 pass | (not run) |
+
+8.0 passes the corpus CI builds and fails the larger one a developer has
+locally, so 10.0 is the first value with headroom on both.
 
 ## When this file can be deleted
 
