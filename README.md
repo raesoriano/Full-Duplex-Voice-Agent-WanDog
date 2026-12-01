@@ -367,6 +367,15 @@ captions after the fact calls it again on the same Document; running it twice
 appended every block a second time, so a two-slide deck came back with each
 locator present twice.
 
+The pointer is only written for a slide that has **no block of its own**. On the
+ME4 deck all 38 slides carry text, so `## slide 22` already made slide 22
+findable and the pointer bought no reach — while costing real ranking: six
+near-identical short chunks took the top six places for "is there a picture on
+slide 30" and pushed the actual answer, `slide 30/img 34`, to eighth. BM25
+rewards a short chunk that matches the query terms, and a pointer block is
+nothing but query terms. With the redundant ones gone that query returns
+`slide 30/img 34` in the top three.
+
 ### A dense picture needs the retry, not a bigger budget
 
 The vision role runs with thinking on, and a thinking model bills its reasoning

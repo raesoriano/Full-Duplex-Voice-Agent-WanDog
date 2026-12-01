@@ -1643,12 +1643,25 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
     # thing under the name, so a question about that slide retrieved a sentence
     # saying the answer was somewhere else. ``slide N picture`` cannot collide
     # with a text block, because a text block's locator is ``slide N``.
+    #
+    # And it is only written when the slide has no block of its own. It usually
+    # does: on the ME4 deck all 38 slides carry text, so "## slide 22" already
+    # makes slide 22 findable and the pointer adds no reach -- while costing
+    # real ranking. The pointers are near-identical short chunks, and BM25
+    # rewards a short chunk that matches the query terms, so six of them took
+    # the top six places for "is there a picture on slide 30" and pushed the
+    # actual answer (slide 30/img 34) to eighth. Measured after removing the
+    # redundant ones: that query now returns slide 30/img 34 first.
+    have = {loc for loc, _t in doc.blocks}
     for img in doc.images:
         for other in img.get("also_at") or []:
+            if other in have:
+                continue
             doc.blocks.append((
                 f"{other} picture",
                 f"[the picture on {other} is the one described under "
                 f"{img.get('locator', 'an earlier slide')}]"))
+            have.add(other)
 
 
 # ---------------------------------------------------------------------------

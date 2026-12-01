@@ -228,12 +228,46 @@ def test_pointer_locator_is_distinct() -> None:
         doc = ingest.ingest_file(str(p), caption=False, images=True)
         ingest.see(doc, str(d), caption=False)
         locs = [loc for loc, _t in doc.blocks]
+        # A slide with NO text of its own is the case the pointer exists for:
+        # without it nothing in the corpus says slide 2 shows a picture.
         check("the pointer exists", "slide 2 picture" in locs, locs)
         check("the pointer does not take the slide's own locator",
               "slide 2" not in locs, locs)
         import collections
         dupes = [k for k, v in collections.Counter(locs).items() if v > 1]
         check("no locator appears twice", not dupes, dupes)
+
+
+def test_pointer_is_skipped_when_redundant() -> None:
+    print("\n3b. A pointer is not written for a slide that has its own block")
+    # Every slide in the ME4 deck carries text, so "## slide 22" already makes
+    # slide 22 findable and the pointer buys no reach -- while costing ranking,
+    # because near-identical short chunks beat the real answer in BM25.
+    # Measured: six pointers took the top six places for "is there a picture on
+    # slide 30" and pushed slide 30/img 34 to eighth.
+    from pptx import Presentation
+    from pptx.util import Inches
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        png = d / "same.png"
+        png.write_bytes(_png())
+        prs = Presentation()
+        blank = prs.slide_layouts[6]
+        for i in range(2):
+            s = prs.slides.add_slide(blank)
+            # A text box on each slide, so each has a block of its own.
+            tb = s.shapes.add_textbox(Inches(1), Inches(4), Inches(4), Inches(1))
+            tb.text_frame.text = f"Slide {i + 1} body text about roots"
+            s.shapes.add_picture(str(png), Inches(1), Inches(1), Inches(2), Inches(1.5))
+        p = d / "withtext.pptx"
+        prs.save(str(p))
+
+        doc = ingest.ingest_file(str(p), caption=False, images=True)
+        ingest.see(doc, str(d), caption=False)
+        locs = [loc for loc, _t in doc.blocks]
+        check("both slides have their own block", "slide 1" in locs and "slide 2" in locs, locs)
+        check("no redundant pointer was written",
+              "slide 2 picture" not in locs, locs)
 
 
 # ---------------------------------------------------------------------------
@@ -324,6 +358,7 @@ def main() -> None:
     test_notes_are_read_from_xml()
     test_notes_beat_the_text_frame_on_a_real_deck()
     test_pointer_locator_is_distinct()
+    test_pointer_is_skipped_when_redundant()
     test_refusals_reach_the_corpus()
     test_me4_deck_end_to_end()
     print("\n" + "=" * 70)
