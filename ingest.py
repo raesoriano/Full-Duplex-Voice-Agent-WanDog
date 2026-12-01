@@ -193,6 +193,44 @@ class IngestRefused(ValueError):
 # ---------------------------------------------------------------------------
 # The Document
 # ---------------------------------------------------------------------------
+def _content_id(source_path: str, kind: str = "", meta: Optional = None) -> str:
+    """A stable 16-hex-char id for a document, independent of where it sat.
+
+    Content-addressed on purpose. The previous id was
+    ``sha256(source_path)[:16]``, and an archive member's source path is the
+    temp directory it was unpacked into -- different on every upload. Ten
+    uploads of one zip produced ten corpus files for the same deck, 721 chunks
+    between them, all ranked against each other; and because each is a
+    different path, OnIt's per-file chunk cap never bound. Measured on session
+    2026-11-30T1730-bf6c: 156 files for 77 documents, 93% of chunks duplicated.
+
+    The basename is part of the hash as well as the bytes, so two documents with
+    identical content but different names stay separate -- a question naming
+    one of them must be able to reach it.
+
+    Falls back to the old path-keyed hash when the file is unreadable (a caller
+    holding only a path after the temp dir was cleaned), so nothing that worked
+    before stops working.
+    """
+    meta = meta or {}
+    name = os.path.basename(source_path or "")
+    try:
+        h = hashlib.sha256()
+        h.update(name.encode("utf-8", "replace"))
+        h.update(b"\0")
+        with open(source_path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        return h.hexdigest()[:16]
+    except OSError:
+        pass
+    # No bytes available. An archive member still has its own name, which is
+    # enough to make two different members differ; two uploads of the same
+    # member will then also collide, which is what we want.
+    key = f"{meta.get('archive', '')}/{name}" if name else (source_path or kind)
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
 @dataclass
 class Document:
     """One source file, parsed into citable blocks.
@@ -210,7 +248,36 @@ class Document:
 
     @property
     def id(self) -> str:
-        return hashlib.sha256(self.source_path.encode("utf-8")).hexdigest()[:16]
+        """A name for this document that survives being re-uploaded.
+
+        Content-addressed: the basename plus a hash of the bytes. See the
+        module note in ``_content_id`` for the duplicate corpus this replaces.
+        """
+        return _content_id(self.source_path, self.kind, self.meta)
+
+    @property
+    def name(self) -> str:
+        return os.path.basename(self.source_path)
+
+    def stale_corpus_files(self, dest_dir: str) -> list:
+        """Corpus files for this document that this write does NOT own.
+
+        A file whose stem matches but whose hash suffix differs is an older
+        copy of the same document -- the residue of the path-keyed naming.
+        Returned so a caller can report or prune them; never deleted here,
+        because deleting corpus files is destructive and this property is
+        called from places that must not have side effects.
+        """
+        stem = _safe_stem(Path(self.name).stem or "document")
+        keep = f"{stem}--{self.id[:8]}.md"
+        out = []
+        try:
+            for p in Path(dest_dir).glob(f"{stem}--*.md"):
+                if p.name != keep:
+                    out.append(str(p))
+        except OSError:
+            return []
+        return sorted(out)
 
     @property
     def name(self) -> str:
@@ -803,6 +870,85 @@ def _image_ext(partname, blob: bytes) -> str:
     return ""
 
 
+def _carve_metafile(blob: bytes):
+    """Extract an embedded raster from a WMF/EMF metafile, or return None.
+
+    A PowerPoint chart, equation or grouped drawing is stored as a metafile
+    whose *preview* is usually a plain device-independent bitmap. The container
+    cannot be handed to a vision endpoint -- it answers HTTP 400 "expected image
+    mime type" -- so the picture is written with no extension, never described,
+    and its slide has an unreadable hole in it. Measured on the ME4 deck: slide
+    5's only content is ``image2.wmf``, 678 KB, and it was the one picture out
+    of 52 that no question could ever reach.
+
+    The DIB is right there. A WMF records its raster in an META_STRETCHDIB
+    record: a BITMAPINFOHEADER, an optional palette, then the pixel array. EMF
+    puts the same structure in an EMR_STRETCHDIBITS. So: find the header, read
+    the geometry it declares, and if the pixel array the header implies is
+    actually present, wrap the three pieces in a BMP container and let Pillow
+    decode it. That is not a guess -- the sizes have to agree or it is rejected.
+
+    Returns ``(png_bytes, width, height)`` or ``None``. Never raises: a metafile
+    that does not carve is exactly as readable as it was before.
+    """
+    if not blob or len(blob) < 64:
+        return None
+    head = blob[:4]
+    is_wmf = head == b"\xd7\xcd\xc6\x9a" or head[:4] == b"\x01\x00\x09\x00"
+    is_emf = head == b"\x01\x00\x00\x00" or blob[40:44] == b" EMF"
+    if not (is_wmf or is_emf):
+        return None
+    try:
+        import io
+        import struct
+        from PIL import Image
+    except Exception:                                   # noqa: BLE001
+        return None
+
+    # Walk every offset at the natural 2-byte alignment looking for a
+    # BITMAPINFOHEADER that describes a plausible image whose pixels are
+    # actually there. The first one that decodes wins; a false positive fails
+    # the size check or Pillow's own validation, not the caller.
+    for off in range(0, min(len(blob) - 44, 4096), 2):
+        try:
+            hdr_size = struct.unpack_from("<I", blob, off)[0]
+        except struct.error:
+            break
+        if hdr_size not in (40, 108, 124):
+            continue
+        try:
+            width, height = struct.unpack_from("<ii", blob, off + 4)
+            planes, bpp = struct.unpack_from("<HH", blob, off + 12)
+        except struct.error:
+            continue
+        # 2, not 16: a small preview is still a picture, and the
+        # real filter is the size check plus Pillow's decode below.
+        if not (2 <= width <= 8192 and 2 <= abs(height) <= 8192):
+            continue
+        if planes != 1 or bpp not in (1, 4, 8, 16, 24, 32):
+            continue
+        palette = (1 << bpp) * 4 if bpp <= 8 else 0
+        stride = ((width * bpp + 31) // 32) * 4
+        need = stride * abs(height)
+        pixel_at = off + hdr_size + palette
+        if need <= 0 or pixel_at + need > len(blob):
+            continue
+        try:
+            bmp = (b"BM" + struct.pack("<IHHI", 14 + hdr_size + palette + need,
+                                       0, 0, 14 + hdr_size + palette)
+                   + blob[off:off + hdr_size]
+                   + blob[off + hdr_size:pixel_at]
+                   + blob[pixel_at:pixel_at + need])
+            with Image.open(io.BytesIO(bmp)) as im:
+                im.load()
+                out = io.BytesIO()
+                im.convert("RGB").save(out, format="PNG")
+            return out.getvalue(), im.width, im.height
+        except Exception:                               # noqa: BLE001
+            continue
+    return None
+
+
 def _pptx_pictures(root, part, ns) -> list:
     """Every picture reference under root, as [(sha256, blob, ext)].
 
@@ -839,8 +985,32 @@ def _pptx_pictures(root, part, ns) -> list:
         if sha in found:
             continue
         ext = _image_ext(target.partname, blob)
-        found[sha] = (blob, ext)
-    return [(sha, blob, ext) for sha, (blob, ext) in found.items()]
+        if not ext:
+            # A metafile. PowerPoint stores a chart, an equation or a grouped
+            # drawing this way. The vision endpoint will not accept the
+            # container -- it answers HTTP 400 "expected image mime type" -- so
+            # before this the picture was saved with no extension, never
+            # described, and its slide kept an unreadable hole. But the
+            # container holds a plain DIB preview, which IS a raster image, so
+            # carve it out here where everything downstream (persist, OCR,
+            # caption, locator) can treat it as the picture it is.
+            #
+            # Measured on the ME4 deck: 51 of 52 pictures were readable and the
+            # one that was not (slide 5's image2.wmf, 678 KB) was the ONLY
+            # content on its slide, so a question about slide 5 had nothing to
+            # find. With this, 52 of 52.
+            carved = _carve_metafile(blob)
+            if carved is not None:
+                png, width, height = carved
+                csha = hashlib.sha256(png).hexdigest()
+                if csha in found:
+                    continue
+                found[csha] = (png, "png", {"carved_from": str(target.partname),
+                                            "width": width, "height": height})
+                continue
+        found[sha] = (blob, ext, None)
+    return [(sha, blob, ext, extra)
+            for sha, (blob, ext, extra) in found.items()]
 
 
 def _extract_pptx(doc: Document, path: str, want_images: bool) -> None:
@@ -886,7 +1056,7 @@ def _extract_pptx(doc: Document, path: str, want_images: bool) -> None:
 
         if not want_images:
             continue
-        for sha, blob, ext in _pptx_pictures(root, slide.part, ns):
+        for sha, blob, ext, _extra in _pptx_pictures(root, slide.part, ns):
             if len(blob) < MIN_IMAGE_BYTES:
                 too_small += 1
                 continue
@@ -1484,6 +1654,45 @@ def _image_placeholder(img: dict, loc: str, path: str = "") -> str:
             f"and it was not described.{where}{how}]")
 
 
+# How much of a slide's text to repeat at the top of each of its picture
+# blocks. Long enough to identify the slide, short enough not to swamp the
+# caption that follows it.
+_PICTURE_LEAD_CHARS = 220
+
+_PICTURE_LOC_RE = re.compile(r"^(?P<slide>[^/]+)/img (?P<n>\d+)$")
+
+
+def _picture_heading(loc: str, ordinal: int, siblings: int) -> str:
+    """The heading for a picture block: its slide, and which picture it is.
+
+    ``slide 5/img 5`` becomes ``slide 5 (picture 1 of 1)`` -- see the module
+    note above for why the locator is widened rather than kept. ``page 12/img
+    3`` becomes ``page 12 (picture 2 of 2)`` by the same rule, so a PDF gets the
+    same treatment without a second code path.
+
+    ``ordinal`` is the position WITHIN the slide, not the picture's global
+    index. Using the global index produced "slide 4 (picture 4 of 3)" on the
+    real deck -- a slide with three pictures whose numbers happened to be 2, 3
+    and 4 -- which is both wrong and obviously so to a reader.
+
+    An unrecognised locator is returned unchanged: inventing a heading for a
+    format this does not understand would be worse than leaving it alone.
+    """
+    m = _PICTURE_LOC_RE.match(loc or "")
+    if not m:
+        return loc
+    slide = m.group("slide")
+    if siblings > 1:
+        return f"{slide} (picture {ordinal} of {siblings})"
+    return f"{slide} (picture)"
+
+
+def _slide_of(loc: str) -> str:
+    """The slide/page a picture locator belongs to, or "" when there is none."""
+    m = _PICTURE_LOC_RE.match(loc or "")
+    return m.group("slide") if m else ""
+
+
 def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
     """Turn each recorded image into text blocks.
 
@@ -1565,13 +1774,47 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
     stem = _safe_stem(Path(doc.source_path).stem) if doc.source_path else "doc"
     persisted = 0
 
+    # How many pictures share each slide, so a heading can say "1 of 3", and a
+    # running count so the ordinal is the position within the slide.
+    _per_slide = {}
+    for _img in doc.images:
+        _s = _slide_of(_img.get("locator") or "")
+        if _s:
+            _per_slide[_s] = _per_slide.get(_s, 0) + 1
+    _seen_on_slide = {}
+    # The slide's own text, by locator, for the "On this slide" line. Read from
+    # the blocks already built, before this loop appends any picture block.
+    _slide_text = {}
+    for _loc, _text in doc.blocks:
+        _slide_text[_loc] = " ".join((_text or "").split())
+
     for idx, img in enumerate(doc.images, 1):
         data = img["bytes"]
         loc = img["locator"] or "image"
+        # Every block this picture produces is headed by the SLIDE, with the
+        # picture named in parentheses, and opens with the slide's own text.
+        # See the module note: this is what lets one retrieved chunk answer
+        # "what is on slide 5", under a two-chunks-per-file cap.
+        _slide = _slide_of(loc)
+        _seen_on_slide[_slide] = _seen_on_slide.get(_slide, 0) + 1
+        head = _picture_heading(loc, _seen_on_slide[_slide],
+                                _per_slide.get(_slide, 1))
+        _lead = _slide_text.get(_slide, "") if _slide else ""
+        if _lead:
+            # Capped: the slide's full text is its own block, one hit away.
+            # Repeating all of it into every picture block on the slide made a
+            # six-picture slide carry 554 characters six times over, which
+            # lengthens the chunk enough to depress its own BM25 score and
+            # spends context the caption needs.
+            if len(_lead) > _PICTURE_LEAD_CHARS:
+                _lead = _lead[:_PICTURE_LEAD_CHARS].rsplit(" ", 1)[0] + " ..."
+            _lead = f"On this slide: {_lead}"
 
         ocr_text = _ocr_bytes(data, img.get("ext", "png"))
         if ocr_text:
-            doc.blocks.append((f"{loc} text" if loc else "text", ocr_text))
+            doc.blocks.append((f"{head} -- text" if loc else "text",
+                               (f"{_lead}\n{ocr_text}".strip()
+                                if _lead else ocr_text)))
             img["ocr_chars"] = len(ocr_text)
 
         # Write first, caption second -- so the bytes exist either way.
@@ -1597,7 +1840,10 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
         if not ext:
             # No raster bytes: nothing can read it, so do not spend an OCR or a
             # vision call finding that out.
-            doc.blocks.append((loc, _image_placeholder(img, loc, out)))
+            doc.blocks.append((head,
+                               (f"{_lead}\n\n{_image_placeholder(img, loc, out)}"
+                                .strip() if _lead
+                                else _image_placeholder(img, loc, out))))
             continue
 
         if not have_vision:
@@ -1606,7 +1852,10 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
                 # anyway: without a block its locator never reaches the index,
                 # so no question can find it and no answer can cite it -- the
                 # picture is extracted, counted, and still invisible.
-                doc.blocks.append((loc, _image_placeholder(img, loc, out)))
+                doc.blocks.append((head,
+                                   (f"{_lead}\n\n{_image_placeholder(img, loc, out)}"
+                                    .strip() if _lead
+                                    else _image_placeholder(img, loc, out))))
             continue
 
         if not img.get("path"):
@@ -1619,8 +1868,9 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
                 doc.blocks.append((loc, _image_placeholder(img, loc, out)))
             continue
         if caption_text:
-            doc.blocks.append((f"{loc} description" if loc else "description",
-                               _clean(caption_text)))
+            doc.blocks.append((f"{head} -- description" if loc else "description",
+                               (f"{_lead}\n\n{_clean(caption_text)}".strip()
+                                if _lead else _clean(caption_text))))
             img["caption_chars"] = len(caption_text)
         elif not ocr_text:
             doc.blocks.append((loc, _image_placeholder(img, loc, out)))
@@ -2053,10 +2303,17 @@ def write_text_corpus(docs: Iterable[Document], dest_dir: str,
         # cut, which is why "the images are still not ingested" kept coming back
         # as a parser question when the parser had found all 52.
         if doc.refusals:
-            lines.append("")
-            lines.append("Incomplete: this file was only partly read.")
+            # Its own section, not loose lines above the first heading. Loose
+            # lines become part of the preamble, and the indexer folds the
+            # preamble into the FIRST locator block -- which made slide 1 the
+            # strongest chunk in the document. See the note in the branch
+            # commit: "what is on slide 1" returned the title slide's
+            # boilerplate ahead of slide 1's content.
+            lines += ["## about this file", "",
+                      "Incomplete: this file was only partly read."]
             for r in doc.refusals:
                 lines.append(f"- {r}")
+            lines.append("")
         lines.append("")
         for loc, text in doc.blocks:
             if loc:

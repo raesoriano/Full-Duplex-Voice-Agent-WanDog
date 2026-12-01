@@ -69,6 +69,9 @@ BATCH_PAUSE = float(os.environ.get("WANDOG_CAPTION_PAUSE", "2.0"))
 # optional middle group let `.*` absorb the path, so `path` came back None on
 # every block and the whole pass silently found nothing to do.
 _PLACEHOLDER_RE = re.compile(r"^\[picture at [^:]+: [^\]]*\]$", re.S)
+# The locator a placeholder states about itself: "[picture at slide 5/img 5: ...]".
+# This is the canonical locator; the section heading may be widened.
+_PLACEHOLDER_LOC_RE = re.compile(r"^\[picture at (?P<loc>[^:\]]+):")
 _PLACEHOLDER_PATH_RE = re.compile(r"Saved at (?P<path>[^\]]+?)\.\s")
 
 # Every rewrite below is read-modify-write on a whole file. Two caption passes
@@ -231,9 +234,19 @@ def pending(corpus_dir: str, cache: Optional[CaptionCache] = None) -> list:
         for block in re.split(r"^## ", text, flags=re.M)[1:]:
             head, _, body = block.partition("\n")
             loc = head.strip()
-            body = body.strip()
+            # A picture block's heading is widened ("slide 5 (picture 1 of 1)")
+            # and its body opens with the slide's own text. The locator the
+            # cache and apply_caption use is still the original one, so peel
+            # both back before matching.
+            body = _strip_lead(body)
             if not _PLACEHOLDER_RE.match(body):
                 continue
+            # The heading is widened ("slide 5 (picture 1 of 1)"); the locator
+            # apply_caption and the cache use is the original one, and the
+            # placeholder body still states it. Prefer that.
+            stated = _PLACEHOLDER_LOC_RE.match(body)
+            if stated:
+                loc = stated.group("loc").strip()
             m = _PLACEHOLDER_PATH_RE.search(body)
             img_path = (m.group("path") or "").strip() if m else ""
             if not img_path or not os.path.exists(img_path):
@@ -256,6 +269,54 @@ def pending(corpus_dir: str, cache: Optional[CaptionCache] = None) -> list:
 # ---------------------------------------------------------------------------
 # Rewriting the corpus file
 # ---------------------------------------------------------------------------
+# A locator that names a picture: "slide 5/img 5", "page 12/fig 3".
+_PICTURE_LOC_RE = re.compile(r"/\s*(?:img|fig|image)\s*\d+\s*$", re.I)
+
+_PICTURE_HEAD_RE = re.compile(r"^(?P<slide>[^/]+) \(picture")
+
+
+def _heading_is(head: str, locator: str) -> bool:
+    """Does this ``##`` heading name this locator?
+
+    Exact match, or -- for a picture -- the heading is the widened form of the
+    locator's slide: ``slide 5/img 5`` matches ``slide 5 (picture 1 of 1)``.
+
+    The picture number is not compared, because the heading deliberately drops
+    it (see ingest._picture_heading). That is safe: the caller passes the
+    locator of a block it has already located, and the body still states the
+    canonical locator verbatim.
+    """
+    head = (head or "").strip()
+    locator = (locator or "").strip()
+    if not head or not locator:
+        return False
+    if head == locator:
+        return True
+    # Only a PICTURE locator may match a widened heading. "slide 1" names the
+    # slide's text block and must keep matching exactly, or a caption would be
+    # written over the slide's own text.
+    if not _PICTURE_LOC_RE.search(locator):
+        return False
+    m = _PICTURE_HEAD_RE.match(head)
+    if not m:
+        return False
+    slide_of_locator = _PICTURE_LOC_RE.split(locator, maxsplit=1)[0].strip()
+    return bool(slide_of_locator) and m.group("slide").strip() == slide_of_locator
+
+
+def _strip_lead(body: str) -> str:
+    """Drop the "On this slide: ..." line a picture block now opens with.
+
+    Only that exact prefix is removed, and only from the first line, so a
+    caption that happens to mention a slide is untouched.
+    """
+    body = body.strip()
+    if body.startswith("On this slide: "):
+        _, _, rest = body.partition("\n")
+        return rest.strip()
+    return body
+
+
 def apply_caption(md_path: str, locator: str, caption: str) -> bool:
     """Replace one placeholder block with the caption. Returns True if changed.
 
@@ -272,12 +333,21 @@ def apply_caption(md_path: str, locator: str, caption: str) -> bool:
     changed = False
     for i in range(1, len(parts)):
         head, sep, body = parts[i].partition("\n")
-        if head.strip() != locator:
+        if not _heading_is(head, locator):
             continue
-        if not _PLACEHOLDER_RE.match(body.strip()):
+        if not _PLACEHOLDER_RE.match(_strip_lead(body)):
             continue
+        # Keep the slide's own text at the top of the block, if it has one --
+        # that line is what makes one retrieved chunk answer "what is on slide
+        # 5" without needing the slide's separate block as well. Replacing the
+        # whole body would caption the picture and lose its slide.
+        lead = ""
+        raw = body.strip()
+        if raw.startswith("On this slide: "):
+            lead, _, _rest = raw.partition("\n")
+            lead = lead.strip() + "\n\n"
         # Keep the blank-line structure: heading, blank, text, blank.
-        parts[i] = f"{head}{sep}\n{caption}\n\n"
+        parts[i] = f"{head}{sep}\n{lead}{caption}\n\n"
         changed = True
         break
     if not changed:
@@ -328,7 +398,7 @@ def _has_uncaptioned_block(text: str) -> bool:
     """
     for block in re.split(r"^## ", text, flags=re.M)[1:]:
         _, _, body = block.partition("\n")
-        body = body.strip()
+        body = _strip_lead(body)
         if not _PLACEHOLDER_RE.match(body):
             continue
         m = _PLACEHOLDER_PATH_RE.search(body)

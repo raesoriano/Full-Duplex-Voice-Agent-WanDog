@@ -549,7 +549,10 @@ def test_silent_picture_gets_a_block() -> None:
         # ingest_file runs see() itself, so this is the whole pipeline.
         doc = ingest.ingest_file(str(deck), caption=False, images=True)
         check("the pictures were extracted", len(doc.images) == 3, len(doc.images))
-        placeholders = [t for _l, t in doc.blocks if t.startswith("[picture at")]
+        # The placeholder is no longer at position 0 of its block: the block
+        # opens with "On this slide: ..." so one retrieved chunk can answer a
+        # question about the slide. Match on containment.
+        placeholders = [t for _l, t in doc.blocks if "[picture at" in t]
         check("one placeholder per image", len(placeholders) == len(doc.images),
               f"{len(placeholders)} placeholders, {len(doc.images)} images")
         check("the placeholder names the locator",

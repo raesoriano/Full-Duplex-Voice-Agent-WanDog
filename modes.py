@@ -51,7 +51,13 @@ MODE_DOCS = "docs"
 MODE_HYBRID = "hybrid"
 MODE_OPEN = "open"
 MODES = (MODE_DOCS, MODE_HYBRID, MODE_OPEN)
-DEFAULT_MODE = MODE_DOCS
+# The mode used when a caller names no mode and the environment sets none.
+# `hybrid`, not `docs`: `docs` is the only mode that REMOVES tools, and a
+# default that subtracts capability has to be argued for rather than
+# inherited. See the long note on ``config.MODE`` for the measurement behind
+# that (a docs-mode session with zero `search` calls, and a model reduced to
+# shelling out to `curl` because the tool it wanted did not exist).
+DEFAULT_MODE = MODE_HYBRID
 
 # Tools that reach the network but live on the LOCAL server, so dropping the
 # net server does not remove them. This is the list §5 says to filter, and it

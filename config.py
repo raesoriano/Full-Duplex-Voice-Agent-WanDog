@@ -410,10 +410,9 @@ MCP_DOCUMENTS_PATH = os.environ.get(
 # Mode -- what a session is allowed to answer from (ME4 plan §5)
 # ---------------------------------------------------------------------------
 # 'docs'   : the session corpus only. Answer from the documents, cite the
-#            locator, refuse when the corpus is silent. **The default when a
-#            corpus exists**, which is the whole point of ME4.
+#            locator, refuse when the corpus is silent. The strict mode.
 # 'hybrid' : documents first, web to fill the gaps, and the web part is
-#            LABELLED so the answer is auditable.
+#            LABELLED so the answer is auditable. **The default.**
 # 'open'   : ME3 behaviour, unchanged -- no corpus, the web is fair game.
 #
 # Enforcement is in two places, because a prompt is not enforcement (modes.py
@@ -424,9 +423,41 @@ MCP_DOCUMENTS_PATH = os.environ.get(
 #      `fetch_content` and `github_repo` -- are filtered out of the context
 # `local_search` survives both, which is what §4.0 needs.
 #
+# WHY THE DEFAULT IS 'hybrid' AND NOT 'docs'
+# ------------------------------------------
+# It used to be 'docs', on the reading that a corpus is the ME4 case. Two
+# things were wrong with that, and both were measured on session
+# 2026-11-30T1730-bf6c:
+#
+#   * `docs` is the one mode that REMOVES tools -- four of them: `search` and
+#     `get_weather` (the net server is never spawned) plus `fetch_content` and
+#     `github_repo` (filtered from the context). So the default silently
+#     deleted the web, and a default that subtracts capability has to be
+#     argued for, not inherited. 3427 events in that session, zero `search`
+#     calls, and the model fell back to `bash curl https://www.google.com/
+#     search?q=...`, which OnIt refuses with an opaque "Separator is not
+#     found, and chunk exceed the limit". "The web search is broken" was the
+#     only visible explanation, and it was wrong: the tool was never there.
+#
+#   * `docs` removes the web exactly when a corpus exists -- which is exactly
+#     when someone has documents open AND wants the news alongside them. The
+#     restriction is right; making it the unasked-for default is not.
+#
+# `hybrid` is the mode that does not subtract. With a corpus it is
+# documents-first with the web labelled; with no corpus `modes.prompt_block`
+# returns nothing for it, so it behaves as `open` and there is nothing to
+# cite anyway. `docs` is still there, one flag away, for when the answer MUST
+# be traceable to the corpus and nothing else.
+#
 # The mode is fixed at launch. --mode on the command line sets this before
 # anything reads it; WANDOG_MODE does the same from the environment.
-MODE = os.environ.get("WANDOG_MODE", "docs").strip().lower() or "docs"
+#
+# Not derived from "is there a corpus?" even though §5 phrases the rule that
+# way: the mode is read here, at import, and an upload arrives later in the
+# same process. A launch that guessed "no corpus yet, so `open`" would be
+# wrong for the rest of the session -- the failure would be the mirror of the
+# one above, with the corpus unreachable in a session that has one.
+MODE = os.environ.get("WANDOG_MODE", "hybrid").strip().lower() or "hybrid"
 MODE_DOCS, MODE_HYBRID, MODE_OPEN = "docs", "hybrid", "open"
 MODES = (MODE_DOCS, MODE_HYBRID, MODE_OPEN)
 

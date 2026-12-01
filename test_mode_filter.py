@@ -86,8 +86,24 @@ def test_modes() -> bool:
           modes.normalise("session") == "hybrid")
     check("the old expanded tier maps to open",
           modes.normalise("expanded") == "open")
-    check("docs is the default (a corpus is the ME4 case)",
-          modes.DEFAULT_MODE == "docs", modes.DEFAULT_MODE)
+    # The default must not be the mode that removes tools. That was the
+    # regression: `docs` was the default, so every session silently lost
+    # `search`, `get_weather`, `fetch_content` and `github_repo` without anyone
+    # choosing it, and "the web search is broken" was the only visible
+    # explanation.
+    check("the default mode does not remove tools",
+          modes.DEFAULT_MODE != "docs",
+          f"{modes.DEFAULT_MODE} removes {sorted(modes.dropped_tool_names('docs'))}")
+    check("the default mode keeps the whole tool surface",
+          modes.filter_tools(FULL, modes.DEFAULT_MODE) == FULL,
+          [t.__name__ for t in modes.filter_tools(FULL, modes.DEFAULT_MODE)])
+    check("the default mode still has the corpus and the web",
+          modes.describe(modes.DEFAULT_MODE)["corpus"]
+          and modes.describe(modes.DEFAULT_MODE)["web"],
+          modes.describe(modes.DEFAULT_MODE))
+    check("docs is still selectable, and still the strict one",
+          modes.describe("docs")["corpus"] and not modes.describe("docs")["web"],
+          modes.describe("docs"))
     return _ok
 
 

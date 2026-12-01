@@ -120,7 +120,10 @@ def test_placeholder_names_the_saved_path():
     jail = tempfile.mkdtemp()
     doc = _doc_with_images(1)
     ingest.see(doc, jail, caption=False)
-    text = " ".join(t for _loc, t in doc.blocks if t.startswith("[picture at"))
+    # The placeholder is no longer at position 0 -- the block opens with the
+    # slide's own text. Find the block that CONTAINS a placeholder.
+    text = " ".join(t for _loc, t in doc.blocks if "[picture at" in t)
+    assert text, "no block carried a placeholder"
     assert "Saved at" in text
     # The path ends at ". Call caption_image" (or ".]" when not saved).
     saved = text.split("Saved at ", 1)[1]
@@ -136,7 +139,8 @@ def test_placeholder_tells_the_model_how_to_ask():
     jail = tempfile.mkdtemp()
     doc = _doc_with_images(1)
     ingest.see(doc, jail, caption=False)
-    text = " ".join(t for _loc, t in doc.blocks if t.startswith("[picture at"))
+    text = " ".join(t for _loc, t in doc.blocks if "[picture at" in t)
+    assert text, "no block carried a placeholder"
     assert "caption_image" in text
 
 
@@ -151,7 +155,8 @@ def test_metafile_placeholder_does_not_promise_a_caption():
     jail = tempfile.mkdtemp()
     doc = _doc_with_images(1, ext="", blob=EMF_HEAD * 100)
     ingest.see(doc, jail, caption=False)
-    text = " ".join(t for _loc, t in doc.blocks if t.startswith("[picture at"))
+    text = " ".join(t for _loc, t in doc.blocks if "[picture at" in t)
+    assert text, "no block carried a placeholder"
     assert "caption_image" not in text, "a metafile must not be offered for captioning"
     assert "metafile" in text or "not a raster" in text
 
@@ -324,12 +329,30 @@ def test_apply_caption_replaces_the_placeholder():
     assert "[picture at" not in body
 
 
-def test_apply_caption_keeps_the_locator_heading():
-    """The locator is what a citation quotes; losing it breaks citing."""
-    d = _corpus_with_placeholders(1)
-    md, loc, path, sha = captions.pending(d)[0]
-    captions.apply_caption(md, loc, "described")
-    assert f"## {loc}" in Path(md).read_text(encoding="utf-8")
+def test_apply_caption_heads_the_block_with_its_slide():
+    """A picture block is headed by its SLIDE, and still states its locator.
+
+    This replaces an assertion that the heading was "## slide 1/img 1". That
+    heading made a picture its own destination: the caption and the slide's text
+    were separate chunks of the same file, and OnIt caps a result page at two
+    chunks per file, so a question about a slide could not retrieve both. The
+    report was exactly that -- "it identified the image but could not link it to
+    the slide".
+
+    The contract now: the heading names the slide (so "slide 5" finds it for the
+    right reason), and the body states the canonical locator verbatim (so
+    apply_caption and the caption cache keep keying on "slide 1/img 1").
+    """
+    jail = tempfile.mkdtemp()
+    doc = _doc_with_images(1)
+    ingest.see(doc, jail, caption=False)
+    md = ingest.write_text_corpus([doc], jail)[0]
+    body = Path(md).read_text(encoding="utf-8")
+
+    assert "## slide 1 (picture)" in body, body[-400:]
+    assert "/img 1" in body, "the canonical locator must survive in the body"
+    # And the slide's own text is repeated, so the block is self-contained.
+    assert "On this slide: Some slide text." in body, body[-400:]
 
 
 def test_apply_caption_leaves_other_blocks_alone():
