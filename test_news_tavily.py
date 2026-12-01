@@ -190,9 +190,22 @@ def test_echo_guard_wired() -> bool:
     src = inspect.getsource(agent)
     ok = check("FunctionCallUserMuteStrategy is imported",
                "FunctionCallUserMuteStrategy" in src)
+    # Was a string match for "FunctionCallUserMuteStrategy()". That broke when
+    # the strategy was replaced by BoundedFunctionCallMute, a SUBCLASS that
+    # bounds the mute so an approval request cannot make the agent deaf for
+    # 120 s. The property that matters is "a function-call mute strategy is
+    # wired", not "the stock one is wired", so assert the hierarchy.
     ok &= check("it is passed as user_mute_strategies",
-                "user_mute_strategies=" in src and
-                "FunctionCallUserMuteStrategy()" in src)
+                "user_mute_strategies=" in src)
+    import agent as _agent
+    _cls = getattr(_agent, "BoundedFunctionCallMute", None)
+    ok &= check("the wired strategy is a function-call mute strategy",
+                _cls is not None
+                and issubclass(_cls, __import__(
+                    "pipecat.turns.user_mute.function_call_user_mute_strategy",
+                    fromlist=["FunctionCallUserMuteStrategy"]
+                ).FunctionCallUserMuteStrategy),
+                repr(_cls))
     # The mute list must be on the user aggregator params, not somewhere inert.
     ok &= check("it sits on LLMUserAggregatorParams",
                 src.index("user_mute_strategies=") >

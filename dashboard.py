@@ -72,6 +72,13 @@ MIC_CONTROL_FILE = Path(config.DASHBOARD_MIC_FILE)
 TYPED_FILE = Path(config.DASHBOARD_TYPED_FILE)
 STOP_FILE = Path(config.DASHBOARD_STOP_FILE)
 CLEAR_FILE = Path(config.DASHBOARD_CLEAR_FILE)
+# The other half of the approval handshake. The agent writes
+# <log>.pending.json and then polls for this file; nothing else in the
+# dashboard used to touch it, so every approval waited out the full timeout
+# (config.MCP_APPROVAL_TIMEOUT, 120 s) with the mic muted. See
+# render_event's "approval_requested" branch.
+DECISION_FILE = Path(str(config.DASHBOARD_LOG) + ".decision.json")
+PENDING_FILE = Path(str(config.DASHBOARD_LOG) + ".pending.json")
 UPLOAD_FILE = Path(config.DASHBOARD_UPLOAD_FILE)
 
 ASSETS = Path(__file__).parent / "assets"
@@ -693,6 +700,28 @@ def request_stop() -> None:
     _drop(STOP_FILE, {"id": uuid.uuid4().hex, "ts": time.time()})
 
 
+def send_approval(decision: str) -> None:
+    """Answer a pending approval. ``decision`` is "once", "session" or "deny".
+
+    This is the file ``eventbus.request_approval`` polls for. It must be written
+    for every button press: the agent is blocked inside the tool call until it
+    appears, and while it is blocked ``FunctionCallUserMuteStrategy`` suppresses
+    the user's microphone, so no decision means no listening.
+
+    The ``approval_id`` is echoed when it can be read, so a late click cannot
+    answer a *different* request that has since replaced this one.
+    """
+    payload = {"decision": decision, "ts": time.time()}
+    try:
+        pend = json.loads(PENDING_FILE.read_text(encoding="utf-8"))
+        if isinstance(pend, dict) and pend.get("approval_id"):
+            payload["approval_id"] = pend["approval_id"]
+    except Exception:  # noqa: BLE001
+        pass
+    _drop(DECISION_FILE, payload)
+    ss["approval_answer"] = decision
+
+
 def save_upload(name: str, data: bytes) -> str:
     """Write an uploaded file into the session's uploads/ and return its path.
 
@@ -1071,10 +1100,42 @@ def render_event(ev: dict) -> None:
         )
 
     elif kind == "approval_requested":
-        st.warning(
-            f"Approval needed for {ev.get('tool', 'a tool')}: "
-            f"{str(ev.get('command', ev.get('args', '')))[:200]}"
-        )
+        # A warning with no buttons is what made this a 120 s freeze: the agent
+        # blocks inside the tool call waiting for <log>.decision.json, and
+        # FunctionCallUserMuteStrategy mutes the mic for that whole window, so
+        # the agent went deaf and the person saw a message they could not act
+        # on. Measured 2026-12-01: approval_requested at t=431.8 s, then 133 s
+        # of nothing, then "Can you hear me" and no reply. The buttons are the
+        # other half of the handshake eventbus.request_approval already polls.
+        cmd = str(ev.get("command", ev.get("args", "")))[:200]
+        st.warning(f"Approval needed for {ev.get('tool', 'a tool')}: {cmd}")
+        reason = ev.get("reason")
+        if reason:
+            st.caption(str(reason)[:300])
+        # Only offer the buttons while a request is actually pending. After a
+        # decision the file is consumed, and a button that cannot do anything
+        # is worse than no button.
+        if PENDING_FILE.exists():
+            b_once, b_sess, b_deny = st.columns(3)
+            with b_once:
+                if st.button("Allow once", key=f"appr_once_{ts}", type="primary"):
+                    send_approval("once")
+                    st.rerun()
+            with b_sess:
+                if st.button("Allow for session", key=f"appr_sess_{ts}"):
+                    send_approval("session")
+                    st.rerun()
+            with b_deny:
+                if st.button("Deny", key=f"appr_deny_{ts}"):
+                    send_approval("deny")
+                    st.rerun()
+        else:
+            answered = ss.get("approval_answer")
+            st.markdown(
+                f'<div class="fw-meta">answered: {_esc(answered or "no longer pending")}'
+                f' \u00b7 {ts}</div>',
+                unsafe_allow_html=True,
+            )
 
     elif kind == "approval_granted":
         st.markdown(

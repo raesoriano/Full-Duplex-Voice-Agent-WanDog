@@ -459,6 +459,21 @@ MCP_TOOL_TIMEOUT = float(os.environ.get("WANDOG_MCP_TOOL_TIMEOUT", 320))
 # it as a refusal (fail-closed). OnIt's own tickets expire after 900s; we are
 # tighter because a voice agent should not hang mid-conversation.
 MCP_APPROVAL_TIMEOUT = float(os.environ.get("WANDOG_MCP_APPROVAL_TIMEOUT", 120))
+# How long the microphone may stay muted behind a pending approval.
+#
+# The mute is the real cost, not the wait. ``FunctionCallUserMuteStrategy``
+# suppresses user frames -- VAD included -- for as long as the tool call is in
+# flight, so a command waiting on a person makes the agent deaf for the whole
+# wait. Measured 2026-12-01: "Can you hear me" twice, 133 s apart, with no
+# ``user_text`` at all in the event log -- the VAD frames were being dropped, so
+# nothing reached ASR to answer.
+#
+# So the mute is bounded separately from the approval. After this many seconds
+# the pipeline is told the call is over (a synthetic FunctionCallResultFrame),
+# the mic comes back, and the person can talk while the command still waits.
+# The approval keeps its own, longer timeout: a person who steps away should not
+# lose a queued command, but they should not lose their microphone either.
+APPROVAL_MUTE_MAX_SECS = float(os.environ.get("WANDOG_APPROVAL_MUTE_MAX", 20))
 # How much of a tool result the MODEL is allowed to see, in characters.
 # The full result is kept for the dashboard and the session folder; only this
 # much is handed back to the LLM.

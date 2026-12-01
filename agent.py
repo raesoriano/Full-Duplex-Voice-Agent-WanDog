@@ -154,6 +154,7 @@ else:
 import asyncio
 import logging
 import re
+import time
 from pathlib import Path
 
 import pyaudio
@@ -200,6 +201,56 @@ from pipecat.turns.user_mute.function_call_user_mute_strategy import (
 from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import (
     SpeechTimeoutUserTurnStopStrategy,
 )
+
+
+class BoundedFunctionCallMute(FunctionCallUserMuteStrategy):
+    """Mute the mic during a tool call, but never for longer than a bound.
+
+    The stock strategy mutes for as long as any function call is in flight, and
+    the mute covers VAD frames. That is right for a 2-second search and wrong
+    for a command waiting on a person: measured 2026-12-01, an approval request
+    muted the microphone for the full ``MCP_APPROVAL_TIMEOUT`` of 120 s, the
+    person said "Can you hear me" twice 133 s apart, and the event log contains
+    no ``user_text`` between them -- the VAD frames were being dropped before
+    ASR, so nothing could answer.
+
+    The fix is to bound the mute, not the approval. ``config.
+    APPROVAL_MUTE_MAX_SECS`` (20 s) after a call starts, this stops reporting
+    "muted" so the mic comes back and the person can talk, while the tool call
+    itself keeps waiting for its decision. A person who steps away loses
+    nothing; a person who is standing there is not made deaf.
+
+    Why a subclass and not a timeout inside the tool: the tool call has no way
+    to reach the aggregator's mute set, and the mute is evaluated per frame, so
+    the only place the bound can live is here.
+    """
+
+    def __init__(self, max_secs: float):
+        super().__init__()
+        self._max_secs = max(1.0, float(max_secs))
+        self._started: dict = {}
+
+    async def _handle_function_calls_started(self, frame):
+        now = time.monotonic()
+        for f in frame.function_calls:
+            self._started.setdefault(f.tool_call_id, now)
+        await super()._handle_function_calls_started(frame)
+
+    async def process_frame(self, frame) -> bool:
+        muted = await super().process_frame(frame)
+        if not muted:
+            self._started.clear()
+            return False
+        now = time.monotonic()
+        # Drop the mute for any call that has outlived the bound. Doing it here,
+        # per frame, is what makes the recovery immediate rather than waiting
+        # for the next event.
+        expired = [cid for cid in self._function_call_in_progress
+                   if now - self._started.get(cid, now) > self._max_secs]
+        for cid in expired:
+            self._function_call_in_progress.discard(cid)
+            self._started.pop(cid, None)
+        return bool(self._function_call_in_progress)
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -1307,7 +1358,12 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
         # function call is in progress, which is precisely the window the
         # announcement occupies. Barge-in on the agent's *answers* is
         # untouched: the mute lifts on FunctionCallResultFrame.
-        user_mute_strategies=[FunctionCallUserMuteStrategy()],
+        # Bounded, not the stock strategy: an approval request holds a tool
+        # call open for up to MCP_APPROVAL_TIMEOUT (120 s) and the stock mute
+        # covers that whole window, which makes the agent deaf. See the class.
+        user_mute_strategies=[
+            BoundedFunctionCallMute(config.APPROVAL_MUTE_MAX_SECS)
+        ],
         # Hard ceiling so a turn can never hang open waiting for text.
         user_turn_stop_timeout=config.TURN_STOP_TIMEOUT_SECS,
     )

@@ -86,7 +86,7 @@ def fallback_model() -> str:
 # ---------------------------------------------------------------------------
 # The request body: where the thinking knob actually lives
 # ---------------------------------------------------------------------------
-def thinking_fields(role: str) -> dict:
+def thinking_fields(role: str, thinking: Optional[bool] = None) -> dict:
     """The body fields that turn thinking on or off for one role.
 
     Returns ``{}`` when the role wants thinking -- the model's default is on,
@@ -105,7 +105,7 @@ def thinking_fields(role: str) -> dict:
     The order in the dict is the order of confidence, which is also the order
     of the comment above -- the one that works is first.
     """
-    if thinking_for(role):
+    if (thinking_for(role) if thinking is None else thinking):
         return {}
     return {
         "reasoning_effort": "none",
@@ -211,6 +211,7 @@ def complete(
     deadline: Optional[float] = None,
     allow_fallback: bool = True,
     tools: Optional[list] = None,
+    thinking: Optional[bool] = None,
 ) -> dict:
     """One non-streaming completion, routed by role, with the fallback.
 
@@ -239,7 +240,12 @@ def complete(
     }
     if tools:
         body_base["tools"] = tools
-    body_base.update(thinking_fields(role))
+    # ``thinking`` overrides the role's configured setting for THIS call. It
+    # exists because a thinking model can burn the whole budget on reasoning
+    # and return empty content, which every caller then reads as "nothing in
+    # this image". See describe_image.
+    thinking = thinking_for(role) if thinking is None else bool(thinking)
+    body_base.update(thinking_fields(role, thinking))
 
     order = [primary]
     if allow_fallback and fallback_model() and fallback_model() != primary:
@@ -264,7 +270,6 @@ def complete(
     # the whole budget is what made this fire for the vision role and not for
     # the voice role: describe_image passes 600 explicitly, so a rule keyed on
     # "caller passed nothing" never applied to the one role that needed it.
-    thinking = thinking_for(role)
     budget = mt * REASONING_BUDGET_FACTOR if thinking else mt
     for i, model in enumerate(order):
         remaining = None
@@ -466,7 +471,27 @@ def describe_image(path: str, prompt: str = PROMPT_DESCRIBE,
     }]
     out = complete(messages, role=ROLE_VISION, max_tokens=600,
                    temperature=0.2, deadline=timeout)
-    return out["content"]
+    text = (out.get("content") or "").strip()
+    if text:
+        return text
+
+    # Empty content is NOT "the picture is blank". A thinking model bills its
+    # reasoning to the same max_tokens, so a dense slide can spend the entire
+    # budget thinking and return nothing -- and ``complete`` reports that as a
+    # SUCCESS, because its "empty stream" guard checks reasoning too. Measured
+    # on the sample deck with LLM_THINKING_VISION=1: slide 11/14 content 0,
+    # reasoning 17,045 chars, finish_reason "length", completion_tokens 4,800
+    # (600 x REASONING_BUDGET_FACTOR). The caption pass counted those as
+    # failures and left 5 of 23 pictures with a placeholder, which is the
+    # "it cannot see the images in the PowerPoint" report.
+    #
+    # Retrying with thinking OFF answers the question the first call could not
+    # afford: the same four slides return 1,446-1,763 chars in ~2.3 s each.
+    # Only done when the first attempt produced no text at all, so a good
+    # caption never costs a second call.
+    retry = complete(messages, role=ROLE_VISION, max_tokens=600,
+                     temperature=0.2, deadline=timeout, thinking=False)
+    return (retry.get("content") or "").strip()
 
 
 # ---- the probe -------------------------------------------------------------

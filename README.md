@@ -296,6 +296,46 @@ uses for charts and equations — is saved without a fake extension and its
 placeholder says plainly that it cannot be described. It is never offered to
 `caption_image`, because that call could only fail.
 
+### A dense picture needs the retry, not a bigger budget
+
+The vision role runs with thinking on, and a thinking model bills its reasoning
+to the same token budget. A dense slide — a spreadsheet screenshot, an annotated
+plot — can therefore spend the whole 4,800-token budget reasoning and return an
+**empty string**, which `complete()` reports as a success because reasoning was
+not empty. That is what left 5 of 23 pictures in the sample deck as
+placeholders while the parser had extracted all 23 correctly.
+
+`describe_image` now retries with thinking off when the first call returns no
+text. Measured on the four slides that failed: 0 chars with thinking on, then
+1,446–1,763 chars in ~2.3 s each with it off. A caption that works first time
+still costs one call.
+
+### Approvals do not mute the microphone
+
+A command that needs a person is a tool call held open, and Pipecat's function-call
+mute strategy suppresses user frames — VAD included — for as long as any call is
+in flight. Left unbounded, an approval request made the agent deaf for the whole
+`MCP_APPROVAL_TIMEOUT` (120 s), which reads as "the audio stopped working".
+
+Two things bound it. The dashboard's `approval_requested` row renders **Allow
+once / Allow for session / Deny**, writing `<log>.decision.json` — the file
+`eventbus.request_approval` polls, and which nothing used to write. And
+`agent.BoundedFunctionCallMute` stops reporting "muted" after
+`APPROVAL_MUTE_MAX_SECS` (20 s), so the mic returns while the command keeps
+waiting. The approval keeps its own longer timeout: stepping away costs nothing,
+standing there costs nothing either.
+
+### A clipped document keeps its outline
+
+The model sees at most `MCP_MODEL_RESULT_CHARS` (8,000) of a tool result. A
+35 KB corpus file was being clipped to its first 4,000 characters, which landed
+inside the *second* of five spreadsheet sheets — and the model, with no sign the
+file continued, answered "I can only find the Bisection sheet" three times.
+
+When a clipped string carries `##` headings, the cap now keeps the opening plus
+a list of every section, so the model can see the other sheets exist and ask for
+one by name. Plain text is still head-sliced, and search results are untouched.
+
 ### What each parser can see
 
 Reported on this branch: *"the parser cannot identify the images within the pdf

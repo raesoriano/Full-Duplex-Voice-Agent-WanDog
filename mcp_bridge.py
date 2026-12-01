@@ -917,6 +917,95 @@ def _cap_best_window(text: str, terms: list, size: int):
     return max(0, min(best - size // 4, len(text) - size))
 
 
+# A markdown heading at the start of a line. The corpus .md files use ``## `` for
+# every locator (``## slide 12``, ``## sheet Bisection``, ``## page 7``), and
+# that is exactly what an outline of a clipped document has to preserve.
+_DOC_HEADING_RE = re.compile(r"^#{2,3} +(.+)$", re.M)
+
+
+def _doc_outline(text: str, budget: int) -> str:
+    """A compact list of every section heading in ``text``, within ``budget``.
+
+    Why this exists: ``read_file`` on a 35 KB corpus file was clipped to its
+    first 4,000 characters, and the clip fell inside the *second* of five
+    sheets. The model then answered "I can only find the Bisection sheet" about
+    a workbook whose corpus file contained all five, and re-read the same file
+    three times (event log, 2026-12-01) without ever seeing Newton-Raphson,
+    Secant Method or Fixed-Point Iteration. The data was present and reachable;
+    only the head was.
+
+    An outline is what makes a clipped document still *navigable*: the model can
+    see that other sections exist and ask for one by name (``search_document``,
+    ``local_search``) instead of concluding the document is short. Cheap, too --
+    five headings cost ~90 characters against the 4,000 already being spent.
+    """
+    heads = [h.strip() for h in _DOC_HEADING_RE.findall(text)]
+    if not heads:
+        return ""
+    prefix = "\n\n[clipped here. Sections in this file, in order:\n"
+    suffix = "]"
+    room = budget - len(prefix) - len(suffix)
+    if room <= 0:
+        return ""
+    lines: list = []
+    for h in heads:
+        line = f"  - {h}"
+        if len(line) > 70:
+            line = line[:67] + "..."
+        lines.append(line)
+    kept: list = []
+    used = 0
+    for line in lines:
+        if used + len(line) + 1 > room:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    if not kept:
+        return ""
+    body = "\n".join(kept)
+    left = len(lines) - len(kept)
+    tail = f"\n  ... and {left} more" if left else ""
+    return prefix + body + tail + suffix
+
+
+def _cap_doc_field(value: str, clip: int, terms: Optional[list] = None) -> str:
+    """Clip a document body but keep its outline, so it stays navigable.
+
+    Only for strings that carry ``##`` headings -- i.e. corpus markdown. Every
+    other string keeps the plain clip, because a shell transcript has no
+    outline to preserve and inventing one would waste the budget.
+    """
+    if len(value) <= clip:
+        return value
+    outline = _doc_outline(value, max(120, clip // 3))
+    if not outline:
+        return _cap_clip(value, clip, terms)
+    head_room = clip - len(outline)
+    if head_room < 200:
+        return _cap_clip(value, clip, terms)
+    head = value[:head_room].rstrip()
+    return (f"{head}\n[...clipped: showing the first {head_room} of "
+            f"{len(value)} chars]{outline}")
+
+
+def _cap_clip_doc(value, clip: int, terms: Optional[list] = None):
+    """``_cap_clip`` with the outline preserved on document-shaped strings.
+
+    Same recursion, one difference: a string that carries ``##`` headings is
+    clipped by ``_cap_doc_field`` so its sections survive. Used only by
+    ``_cap_json_obj`` -- the list path serves search results, which are already
+    one passage each and have no outline to keep.
+    """
+    if isinstance(value, str):
+        return _cap_doc_field(value, clip, terms)
+    if isinstance(value, list):
+        return [_cap_clip_doc(v, clip, terms) for v in value]
+    if isinstance(value, dict):
+        return {k: (v if k in _CAP_KEEP_INTACT else _cap_clip_doc(v, clip, terms))
+                for k, v in value.items()}
+    return value
+
+
 def _cap_clip(value, clip: int, terms: Optional[list] = None):
     """Shrink the prose inside a result, leaving identity fields whole."""
     if isinstance(value, str):
@@ -995,7 +1084,7 @@ def _cap_json_obj(text: str, limit: int, query: Optional = None) -> Optional:
                 dropped = len(v) - keep
                 v = v[:keep]
             if clip is not None:
-                v = _cap_clip(v, clip, terms)
+                v = _cap_clip_doc(v, clip, terms)
             out[k] = v
         if dropped > 0:
             # Totals are left as the server reported them: they are true, and
@@ -1003,8 +1092,16 @@ def _cap_json_obj(text: str, limit: int, query: Optional = None) -> Optional:
             out["note"] = (f"showing {keep} of {total} {biggest}; "
                            f"{dropped} dropped to fit the model's context")
         elif clip is not None:
-            out["note"] = (f"each text field is cut to {clip} chars to fit the "
-                           f"model's context; urls, dates and counts are intact")
+            # Say what was actually kept. The old wording -- "urls, dates and
+            # counts are intact" -- is search-shaped advice on a document
+            # payload, and it invited the model to treat a clipped file as
+            # complete. A clipped document now names its sections, so the note
+            # points at them instead.
+            out["note"] = (
+                f"each text field is cut to {clip} chars to fit the model's "
+                f"context. A document field keeps its opening plus an outline "
+                f"of every '##' section; read a named section with "
+                f"search_document rather than assuming the file ends here")
         return json.dumps(out, ensure_ascii=False)
 
     options = []
