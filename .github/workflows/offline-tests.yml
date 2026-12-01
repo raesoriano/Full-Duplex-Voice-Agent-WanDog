@@ -186,7 +186,11 @@ jobs:
             python -c "import zipfile; zipfile.ZipFile('me4_sample_data.zip').extractall('.')"
           fi
           if [ -d me4_sample_data ]; then
-            ME4_SAMPLE_DIR="$PWD/me4_sample_data" \
+            # WANDOG_MCP_DOCS_PATH: run_qa.py refuses to start without a corpus
+            # directory, and with no session there is no default. A scratch
+            # directory is enough -- --rebuild ingests into it.
+            WANDOG_MCP_DOCS_PATH="$RUNNER_TEMP/me4-corpus" \
+              ME4_SAMPLE_DIR="$PWD/me4_sample_data" \
               python me4_qa/run_qa.py --rebuild --json me4_qa/report.json
           else
             echo "no sample corpus in this checkout; skipping"
