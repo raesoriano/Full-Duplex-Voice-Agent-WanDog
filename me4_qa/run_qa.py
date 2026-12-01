@@ -64,6 +64,31 @@ def _corpus_dir() -> str:
                 if config.SESSION_WORK_DIR is not None else ""))
 
 
+def _toolkit_path() -> str:
+    """The search toolkit this harness must index through.
+
+    Asks ``config`` rather than hardcoding a path: config.ONIT_REPO resolves
+    ``$ONIT_REPO``, then a sibling ``onit/`` checkout, then ``~/onit``. The old
+    literal ``/home/raesoriano/onit`` meant this script could only ever run on
+    one machine, and failed with FileNotFoundError everywhere else.
+
+    OnIt renamed its package ``src/`` -> ``onit/`` in commit 7a5dfd5, so both
+    layouts are tried. A missing file raises with the paths it looked at rather
+    than a bare FileNotFoundError from deep inside importlib.
+    """
+    import config
+    for parts in (("src",), ("onit",)):
+        path = os.path.join(config.ONIT_REPO, *parts, "mcp", "servers", "tasks",
+                            "local", "search", "toolkit.py")
+        if os.path.exists(path):
+            return path
+    raise SystemExit(
+        "cannot find OnIt's search toolkit. Looked for "
+        f"{config.ONIT_REPO}/src/mcp/servers/tasks/local/search/toolkit.py and "
+        f"{config.ONIT_REPO}/onit/... . Set ONIT_REPO to an OnIt checkout."
+    )
+
+
 def rebuild(corpus: str, caption: bool = False) -> dict:
     """Ingest the sample folder into the corpus dir, then index it.
 
@@ -80,8 +105,7 @@ def rebuild(corpus: str, caption: bool = False) -> dict:
     # Index through the same toolkit local_search uses, so this script and the
     # server cannot disagree about what the corpus contains.
     import importlib.util
-    tk_path = os.path.join(os.environ.get("ONIT_REPO", "/home/raesoriano/onit"),
-                           "src/mcp/servers/tasks/local/search/toolkit.py")
+    tk_path = _toolkit_path()
     spec = importlib.util.spec_from_file_location("toolkit_under_test", tk_path)
     tk = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tk)
@@ -97,8 +121,7 @@ def rebuild(corpus: str, caption: bool = False) -> dict:
 
 def open_index(corpus: str):
     import importlib.util
-    tk_path = os.path.join(os.environ.get("ONIT_REPO", "/home/raesoriano/onit"),
-                           "src/mcp/servers/tasks/local/search/toolkit.py")
+    tk_path = _toolkit_path()
     spec = importlib.util.spec_from_file_location("toolkit_under_test", tk_path)
     tk = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tk)
