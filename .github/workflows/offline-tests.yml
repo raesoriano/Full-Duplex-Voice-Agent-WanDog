@@ -77,11 +77,16 @@ name: offline-tests
 # step under a continue-on-error job still marks the job failed.
 # ---------------------------------------------------------------------------
 
+# The trigger names ONE branch, and that is deliberate. `main` now carries ME4
+# (it was fast-forwarded from the old `ME4` branch on 2026-12-02, when the
+# pre-ME4 tip became `ME3`). Listing both `main` and `ME4` as before would have
+# double-run every push to main -- once per name -- for a branch that no longer
+# exists.
 on:
   push:
-    branches: [main, ME4]
+    branches: [main]
   pull_request:
-    branches: [main, ME4]
+    branches: [main]
   workflow_dispatch:
 
 env:
