@@ -1,0 +1,258 @@
+# ME4-mixed: a router-based hybrid retrieval plan
+
+**Branch:** `ME4-mixed` (from `main` = `90d394b1`, 2026-12-03)
+**Status:** Phase 0 in progress. Phases 1-4 planned, not started.
+**Scope rule:** free tools only. No paid API, no PyTorch, no service that bills
+per call. Every figure below was measured on this box (Pi 5, 8 GB, 4 cores, no
+GPU) against the live session `2026-11-30T1730-bf6c`, not estimated.
+
+---
+
+## 0. Why a router, and why not a knowledge graph
+
+The proposal was: standard vector RAG breaks structural integrity, a full
+knowledge graph over every file is overkill, so route each format to a
+specialist tool and keep a light graph across them.
+
+That is the right shape, and the reason is measurable. Three facts about this
+corpus decide the architecture:
+
+| fact | measurement | what it rules out |
+| ------------------- | ------------------------------------------ | -------------------------- |
+| the corpus is already chunked and ranked | 1,838 chunks, BM25 over 3 fields | "one big markdown in context" |
+| 74.5% of chunk text is duplicated | 1,838 chunks, 468 unique after normalising | any single index, unfixed |
+| no embedding endpoint exists | `embedding_model: None`, 0 vectors | vector RAG as the primary path |
+
+So the plan is not "replace RAG". It is:
+
+1. **Normalise at ingestion** so a spreadsheet stays tabular and a source file
+   stays whole.
+2. **Route retrieval** to a tool that can answer the question's *shape*
+   (a table question goes to SQL, a symbol question goes to an AST lookup).
+3. **Fall back to the whole document** when a chunk cannot carry the answer.
+4. **A light graph** for cross-file entities -- last, and only if 1-3 leave a
+   gap.
+
+A full knowledge graph is deferred, not rejected. Two sqlite tables and a
+recursive CTE cover "which files mention this entity", which is what a voice
+turn actually asks. Neo4j-class graph stores are the wrong shape for 8 GB.
+
+---
+
+## 1. What already exists (keep it; do not rebuild)
+
+The repo is further along than the blueprint assumes. Four of the six pieces
+are present and should be reused rather than replaced.
+
+| blueprint piece | already in the repo | verdict |
+| ----------------------------- | ------------------------------------------- | --------------- |
+| route by MIME at ingestion | `ingest.sniff()` + 9 extractors | **keep** |
+| tables stay tabular | tables become text blocks (`_sheet_blocks`) | extend, see Phase 1 |
+| AST for source code | `grep` / `read_file` tools exist | extend, see Phase 2 |
+| full-document fallback | `read_file(max_chars=100000)` | extend, see Phase 3 |
+| hybrid vector + keyword | `local_search`, `method="hybrid"` | **BM25 only today** |
+| light graph | nothing | build in Phase 4 |
+
+Two existing defects block all of this and are Phase 0.
+
+---
+
+## 2. Phase 0 -- the two defects that make every later number wrong
+
+### 2.1 One document, ten corpus files
+
+**Symptom.** In the live session, one deck is 10 separate indexed documents
+(721 chunks); the workbook is 8 (240 chunks). Of 1,838 chunks, **1,458 are
+redundant** -- the same content stored again under a different path.
+
+**Root cause, reproduced.** `ingest_paths` unpacks an archive into
+`tempfile.mkdtemp(prefix="wandog_unpack_")`, parses the members, writes the
+corpus, and deletes the temp dir in a `finally` (`ingest.py:2234`). But
+`Document.id` is a property that calls `_content_id()`, which **re-opens
+`source_path` and hashes its bytes** at the moment the id is read -- which is
+during `write_text_corpus`, after the temp dir is gone. The `OSError` branch
+then keys the id on `sha256(f"{archive}/{basename}")`, and the archive's name
+differs on every upload (`me4_sample_data (3).zip`).
+
+Reproduced end to end: the same zip, copied to two names, produced
+
+```
+me4_sample_data.zip        -> 02_Roots_of_Equations--0f429ecb.md
+me4_sample_data (1).zip    -> 02_Roots_of_Equations--74ec58a9.md
+```
+
+The comment above `_content_id` claims this was fixed ("Ten uploads of one zip
+produced ten corpus files"). It was not: the fix moved the hash from the path
+to the bytes but left the *read* lazy.
+
+**Why content-addressing by bytes is not enough either.** Two uploads of the
+same deck produce different bytes, because the vision captions embedded in the
+`.md` are not deterministic -- the same Octave plot came back as
+`octave:2> lg2_1 ... x-axis runs from -3 to 4` in one copy and as
+`line plot titled "plot of f(x) = -x^4 ..."` in another. Hashing bytes cannot
+collapse those.
+
+**Fix 1 (the real one).** Compute the id **at parse time**, while the bytes
+exist, and store it on the Document. The archive temp dir then stops mattering.
+This alone collapses 10 uploads of one zip into one document, because the
+member's bytes are identical across them.
+
+**Fix 2 (the residue).** Files already written by the broken path stay on disk
+and stay indexed. `Document.stale_corpus_files()` already exists to find them
+and is **called from nowhere** (`grep` finds only a test). Wire it into
+`write_text_corpus` and prune, guarded so it only ever removes a file whose
+head matches this repo's own corpus format (`# <name>` / `Source:` / `Type:`).
+
+**Acceptance.** Ingest one zip under three different filenames into one corpus
+dir: exactly one `.md` per document, and one document in the index per source
+file. Today it is three.
+
+### 2.2 The result page is not sized to the budget
+
+`local_search` returns `top_k` passages plus up to 6 document openings, and
+WanDog then truncates the whole payload at `MCP_MODEL_RESULT_CHARS = 8000`.
+The truncation keeps whole results and drops the tail -- so the model is told
+"3 of 5" and never learns which two it lost.
+
+Measured over 12 real questions against the live index:
+
+| top_k | over 8,000 chars | worst payload |
+| ----- | ---------------- | ------------- |
+| 3 | **0 / 12** | 6,083 |
+| 4 | 1 / 12 | 8,046 |
+| 5 | 2 / 12 | 10,009 |
+| 8 | 6 / 12 | 12,986 |
+
+**Fix 3.** Derive `top_k` from the budget instead of defaulting to 5: 8,000
+chars, minus a 2,000-char allowance for the openings, divided by the observed
+chunk size, floored at 3 and capped at 20. On this corpus that yields **k=3**,
+and three passages the model can read beat five with the last one cut in half.
+The cap must also state what it dropped.
+
+---
+
+## 3. Phase 1 -- spreadsheets that stay tabular
+
+**The problem is not storage.** Loading `RF Q1.xlsx` into sqlite took 0.04 s
+and 72 KB on stdlib `sqlite3` (3.53.1, FTS5 compiled in). `duckdb` is not
+installed; its aarch64 wheel downloads fine (22 MB) but buys nothing at this
+scale, so it is out.
+
+**The problem is that the sheets are not tables.** Each sheet holds **three
+problems side by side in column bands**:
+
+```
+Bisection       (0-11) (14-25) (28-39)
+Newton-Raphson  (0-6)  (9-15)  (18-24)
+```
+
+`_sheet_blocks` concatenates them row-wise, so row 1 becomes three problem
+statements run together and **no cell is addressable**. A band-splitter turns
+the same file into 15 clean tables with real headers
+(`iteration, a, b, f(a), ...`) in 0.04 s. Text-to-SQL on that is easy; on the
+current blocks it is hopeless. This is the highest-value item in the plan.
+
+**Work.**
+
+- `ingest.py`: detect column bands (a run of blank columns separates problems),
+  emit one block per band with its own header row and a locator
+  (`sheet Bisection, problem 2, rows 9-33`).
+- A `run_sql` tool: read-only, one sqlite file per ingested workbook, table
+  names derived from sheet+band. No `bash` -- the command policy allowlists
+  `python`/`sqlite3`, but a voice turn cannot audit what bash did.
+- Tests: a question whose answer is a number in a band ("what tolerance does
+  the Bisection sheet use") must return it by SQL, not by BM25.
+
+**Effort:** 2-3 focused sessions. Not days of waiting -- see §6.
+
+---
+
+## 4. Phase 2 -- source code as symbols
+
+`ast` is in the standard library and is enough. 65 files → **951 symbols,
+1.05 MB, 0.42 s**. Largest symbol 28.8 k chars, median 602.
+
+- A symbol table: `(path, qualname, kind, start_line, end_line, docstring)`.
+- A `find_symbol` tool that answers "where is `_cap_for_model` defined" as a
+  lookup instead of a grep-and-guess.
+- `grep` and `read_file` stay as they are for the retrieval half.
+
+`tree-sitter` is optional and not added yet: it buys multi-language parsing
+this repo does not need.
+
+**Effort:** 1 session.
+
+---
+
+## 5. Phase 3 and 4
+
+### 3. Whole-document fallback needs a range, not a flag
+
+Measured on the five real documents: 3 of 5 fit under the 8,000-char tool cap,
+4 of 5 under ~32 k, and the workbook fits neither. So a `read_whole_document`
+tool must take `section=` or `start/end`. A flag-only version works on small
+files and silently fails on the ones that matter.
+
+### 4. The light graph, last
+
+Two tables (`entities`, `edges`) plus `WITH RECURSIVE` answer "which files
+mention this entity" without a new dependency or a new failure mode.
+`networkx` is installed if traversal needs it; `rdflib` is not and is not
+needed.
+
+This is where "lightweight GraphRAG" usually becomes a second, worse index.
+Do it after 1-3 show a real gap.
+
+---
+
+## 6. On "days" -- what the estimate actually meant
+
+The earlier estimate was in **sessions**, and that was ambiguous. What it
+should have said:
+
+| what | machine time | why it is not zero |
+| ------------------- | ------------- | ----------------------------------------------- |
+| band-splitter + SQL | ~2 h of work | needs the band detector tested on 3 sheets |
+| symbol table | ~1 h | plus a test that a real symbol is found |
+| budget-derived k | ~30 min | plus re-running the 12-query sweep |
+| **Phase 0** | **~1 h** | measured, reproduced, two fixes, tests |
+
+The wall-clock cost is not typing. It is that every change here is checked
+against a 1,838-chunk live index and a 38-question QA suite, and a wrong
+ranking change is invisible until a question silently gets the wrong slide.
+The 2-day figure was for **Phase 1 with tests on a real workbook**, which is
+the one piece that genuinely needs iteration -- the band detector has to be
+right on three different sheet layouts, not one.
+
+Phase 0, by contrast, is mechanical and is being done now.
+
+---
+
+## 7. Order of work
+
+| phase | work | state |
+| ----- | ------------------------------------------------ | ------------ |
+| 0 | stable document id; prune stale twins; budget-derived k | **in progress** |
+| 1 | band-splitter → sqlite; read-only `run_sql` | planned |
+| 2 | AST symbol table; `find_symbol` | planned |
+| 3 | `read_document(section=...)` fallback | planned |
+| 4 | entities/edges tables + recursive CTE | deferred |
+
+Phase 0 is the gate: every number in Phases 1-4 is measured on an index that
+is currently 74.5% duplicate.
+
+---
+
+## 8. Open question that Phase 0 cannot fix
+
+**OnIt's local tree is not what CI tests.** CI clones the public pin
+`11a70a2` and applies `ci/onit-locators.patch`. That patched pin is a
+**superset** of the local working tree by 112 lines: it contains
+`_promote_named_locator`, `LOCATOR_PROMOTE = 10.0`, `_explicit_locator` and
+`_locator_matches`; the local `toolkit.py` contains **none of them**
+(`grep` count 0 for each).
+
+`test_retrieval.py` passes locally anyway because it does not exercise
+named-locator promotion -- `me4_qa`'s Q10 and Q13 do. So a retrieval fix
+verified here is not necessarily the code CI runs, and vice versa. This has to
+be reconciled before Phase 1 changes ranking, or the two will drift further.

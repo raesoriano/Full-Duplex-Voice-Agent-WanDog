@@ -245,15 +245,35 @@ class Document:
     images: list = field(default_factory=list)      # [{"locator", "path", "bytes"}]
     meta: dict = field(default_factory=dict)
     refusals: list = field(default_factory=list)    # sentences, shown in doctor/dashboard
+    # The content id, computed ONCE while the source bytes still exist.
+    #
+    # ``id`` used to be a pure property that re-opened ``source_path`` on every
+    # read. For a file unpacked from an archive that is fatal: ``ingest_paths``
+    # deletes the unpack directory in a ``finally`` before ``write_text_corpus``
+    # ever asks for the id, so the read raised OSError and ``_content_id`` fell
+    # back to keying on the ARCHIVE's name -- which differs on every upload
+    # ("me4_sample_data (3).zip"). One deck became ten corpus files.
+    #
+    # Measured on session 2026-11-30T1730-bf6c before this field existed: 1,838
+    # chunks, 468 unique, and 1,458 redundant -- one deck stored 10 times, the
+    # workbook 8. Reproduced directly: the same zip copied to two names wrote
+    # ``02_Roots_of_Equations--0f429ecb.md`` and ``--74ec58a9.md``.
+    #
+    # Filled by ``ingest_file`` (and by ``ingest_paths`` for an archive member)
+    # immediately after parsing. Empty means "not yet computed", and the
+    # property falls back to the old behaviour so a hand-built Document in a
+    # test still works.
+    content_id: str = ""
 
     @property
     def id(self) -> str:
         """A name for this document that survives being re-uploaded.
 
-        Content-addressed: the basename plus a hash of the bytes. See the
-        module note in ``_content_id`` for the duplicate corpus this replaces.
+        Content-addressed: the basename plus a hash of the bytes, captured at
+        parse time in ``content_id``. See ``_content_id`` and the field note
+        above for the duplicate corpus this replaces.
         """
-        return _content_id(self.source_path, self.kind, self.meta)
+        return self.content_id or _content_id(self.source_path, self.kind, self.meta)
 
     @property
     def name(self) -> str:
@@ -2093,6 +2113,14 @@ def ingest_file(path: str, *, jail_dir: Optional[str] = None,
     doc.kind = kind
     ext = Path(path).suffix.lower()
     doc.meta["size"] = os.path.getsize(path)
+    # Capture the content id HERE, while the bytes are still on disk.
+    #
+    # An archive member's ``source_path`` is a temp directory that
+    # ``ingest_paths`` deletes before the corpus is written, so a lazy id read
+    # there fell back to hashing the archive's name -- and the archive is
+    # re-named on every upload. Ten uploads of one zip wrote ten corpus files
+    # for one deck. This is the one moment the bytes are guaranteed present.
+    doc.content_id = _content_id(str(path), kind, doc.meta)
 
     if ext in ARCHIVE_EXT or kind in ("gzip", "bzip2", "xz"):
         # Archives are handled by ingest_paths, which owns the recursion. A
@@ -2250,8 +2278,31 @@ def ingest_paths(paths: Iterable[str], *, jail_dir: Optional[str] = None,
 # ---------------------------------------------------------------------------
 # Stage 6/7 -- write the text where the indexer will walk it
 # ---------------------------------------------------------------------------
+def _is_our_corpus_file(path: str) -> bool:
+    """Is this file a corpus .md this module wrote, rather than a user's file?
+
+    The prune in ``write_text_corpus`` deletes, so it must be certain. Every
+    file this module writes opens with ``# <name>``, a blank line, and
+    ``Source: <path>``. Nothing else in a corpus directory has that shape, and
+    a user's own ``report--draft.md`` does not.
+
+    Only the first 400 bytes are read: the header is at the top, and a 300 KB
+    deck should not be read twice to decide whether to delete it.
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(400)
+    except OSError:
+        return False
+    lines = head.splitlines()
+    if len(lines) < 3 or not lines[0].startswith("# "):
+        return False
+    return any(line.startswith("Source: ") for line in lines[1:5])
+
+
 def write_text_corpus(docs: Iterable[Document], dest_dir: str,
-                      on_event: Optional[Callable] = None) -> list:
+                      on_event: Optional[Callable] = None,
+                      prune_stale: bool = True) -> list:
     """Write each document's blocks as one .md beside its original.
 
     Why a text file and not a call into the index: §4.0. ``local_search`` walks
@@ -2267,6 +2318,7 @@ def write_text_corpus(docs: Iterable[Document], dest_dir: str,
     """
     os.makedirs(dest_dir, exist_ok=True)
     written = []
+    pruned = []
     for doc in docs:
         if not doc.blocks:
             continue
@@ -2326,6 +2378,28 @@ def write_text_corpus(docs: Iterable[Document], dest_dir: str,
             logger.warning("could not write %s: %s", out_path, exc)
             continue
         written.append(out_path)
+        # Prune the residue: corpus files for this same source document that
+        # this write does not own.
+        #
+        # ``Document.stale_corpus_files`` was written to find these and was
+        # called from NOWHERE (grep: only a test), so every id the broken lazy
+        # lookup ever produced stayed on disk and stayed indexed. Measured on
+        # the live session: one deck present as 10 corpus files, 721 chunks
+        # between them, all ranked against each other -- and because each is a
+        # different path, the per-file chunk cap never bound.
+        #
+        # Deleting is destructive, so the guard is narrow: only a file whose
+        # own head is this module's corpus format is eligible, and only when
+        # its stem matches this document's stem exactly. A user's own
+        # ``report--notes.md`` in the corpus directory is left alone.
+        if prune_stale:
+            for stale in doc.stale_corpus_files(dest_dir):
+                if _is_our_corpus_file(stale):
+                    try:
+                        os.remove(stale)
+                        pruned.append(stale)
+                    except OSError as exc:
+                        logger.warning("could not prune %s: %s", stale, exc)
         if on_event:
             # The event name is passed positionally into the FIRST parameter of
             # whatever callback the caller supplied. That parameter must not be
@@ -2341,6 +2415,9 @@ def write_text_corpus(docs: Iterable[Document], dest_dir: str,
             # ingest_failed, and the corpus stayed empty. Hence "I can't see the
             # file" even after a quarter of an hour.
             on_event("ingest_document", **doc.summary())
+    # The caller wants to know the corpus got smaller as well as larger: a
+    # silent prune is indistinguishable from a file that was never written.
+    write_text_corpus.pruned = pruned
     return written
 
 
@@ -2423,6 +2500,8 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
         "files_seen": len(candidates),
         "documents": len(docs),
         "indexed_files": len(written),
+        "pruned_files": [os.path.basename(p)
+                         for p in getattr(write_text_corpus, "pruned", [])],
         "blocks": sum(len(d.blocks) for d in docs),
         "chars": sum(d.total_chars() for d in docs),
         "images": sum(len(d.images) for d in docs),
