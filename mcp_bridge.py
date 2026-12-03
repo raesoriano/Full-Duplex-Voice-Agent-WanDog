@@ -87,10 +87,39 @@ class OnItMCPServer:
         spawn_env = dict(os.environ)
         spawn_env["ONIT_DATA_PATH"] = config.MCP_DATA_PATH
         if config.MCP_DOCUMENTS_PATH:
+            # ONIT_DOCUMENTS_PATH is the name the server reads
+            # (tasks/tools/mcp_server.py:678). It was exported here as bare
+            # DOCUMENTS_PATH, which nothing reads, so every spawned server
+            # started with DOCUMENTS_PATH unset -- and `local_search` then
+            # indexed the session jail instead of the corpus it was given.
+            # Measured: the server's DOCUMENTS_PATH was empty while the bridge
+            # believed it had passed the corpus, and the shared index it built
+            # was of the wrong directory.
+            spawn_env["ONIT_DOCUMENTS_PATH"] = config.MCP_DOCUMENTS_PATH
+            # Kept for any deployment that already reads the bare name.
             spawn_env["DOCUMENTS_PATH"] = config.MCP_DOCUMENTS_PATH
         spawn_env["ONIT_STDIO_SPAWNED"] = "1"
         spawn_env["ONIT_APPROVAL_CHANNEL"] = "1"
         spawn_env["ONIT_COMMAND_ALLOWLIST"] = "1"
+        # The same character budget this process caps results at, handed to the
+        # server so the two cannot disagree.
+        #
+        # The server derives its page size from this variable
+        # (local/search/mcp_server._result_budget) and falls back to a literal
+        # 8000 when it is absent. Inheriting the ambient environment is not
+        # enough: config.py's default is a Python literal, not an export, so a
+        # deployment that changed the default in one place and not the other
+        # would have a server sizing pages to 8000 while the bridge cut at
+        # whatever the file said. Nothing would fail; pages would just be
+        # shortened twice, and the second cut is the one that hides results.
+        spawn_env["WANDOG_MCP_MODEL_RESULT_CHARS"] = str(
+            config.MCP_MODEL_RESULT_CHARS)
+        # And the per-tool ceiling, in the same units. `read_document` bounds
+        # its own page before the bridge sees it, so a server that only knew
+        # the global 8,000 would cut the document first and the larger ceiling
+        # here would never apply. One number, two processes.
+        spawn_env["WANDOG_MCP_READ_RESULT_CHARS"] = str(
+            config.result_chars_for("read_document"))
 
         # Tool secrets (OpenWeather, Tavily, GitHub, HuggingFace). The server
         # is a separate process and cannot read the OS keychain, so the keys
@@ -1750,7 +1779,7 @@ class ToolBridgeProcessor(FrameProcessor):
             # the full text stays in the session folder and on the dashboard.
             # This is what keeps a huge MCP payload from being the thing that
             # decides whether the agent speaks.
-            model_text = _cap_for_model(full, config.MCP_MODEL_RESULT_CHARS,
+            model_text = _cap_for_model(full, config.result_chars_for(name),
                                         query=call_args.get("query"))
 
             # Layer 1: make the tool turn observable. The event log used to
@@ -1857,7 +1886,7 @@ class ToolBridgeProcessor(FrameProcessor):
         error string.
         """
         full = text if isinstance(text, str) else str(text)
-        model_text = _cap_for_model(full, config.MCP_MODEL_RESULT_CHARS,
+        model_text = _cap_for_model(full, config.result_chars_for(name),
                                     query=call_args.get("query"))
         if self.guard is not None and self.guard.bus is not None:
             await self.guard.bus.emit(

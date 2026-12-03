@@ -1,7 +1,7 @@
 # ME4-mixed: a router-based hybrid retrieval plan
 
 **Branch:** `ME4-mixed` (from `main` = `90d394b1`, 2026-12-03)
-**Status:** Phase 0 in progress. Phases 1-4 planned, not started.
+**Status:** Phases 0-3 landed and tested. Phase 4 (entities/edges) deferred.
 **Scope rule:** free tools only. No paid API, no PyTorch, no service that bills
 per call. Every figure below was measured on this box (Pi 5, 8 GB, 4 cores, no
 GPU) against the live session `2026-11-30T1730-bf6c`, not estimated.
@@ -103,6 +103,22 @@ and is **called from nowhere** (`grep` finds only a test). Wire it into
 `write_text_corpus` and prune, guarded so it only ever removes a file whose
 head matches this repo's own corpus format (`# <name>` / `Source:` / `Type:`).
 
+**Fix 2b (the prune was deleting live documents).** Wiring the prune in
+exposed a worse bug than the residue it removes. "Stale twin" was decided by
+the filename **stem**, and the stem is not an identity: two unrelated files
+both called `deck.pptx` share it. Reproduced on `HEAD` before the fix --
+upload `deck.pptx` (bytes A), then upload a *different* `deck.pptx` (bytes B),
+and the corpus went from two files back to one, with the first document's text
+deleted and nothing reported. That is silent data loss on an ordinary upload,
+and it is worse than the duplication it was meant to fix.
+
+The corpus header now carries the document's own id (`Doc: <id>`, third line,
+written next to `Source:`/`Type:`), and `stale_corpus_files` keeps a candidate
+only when that line is absent (residue from before the line existed) or names
+this same document. `test_phase0_dedupe.py` pins both halves: a same-named
+different document survives, and a genuine older copy of the *same* document
+is still pruned.
+
 **Acceptance.** Ingest one zip under three different filenames into one corpus
 dir: exactly one `.md` per document, and one document in the index per source
 file. Today it is three.
@@ -132,6 +148,29 @@ The cap must also state what it dropped.
 ---
 
 ## 3. Phase 1 -- spreadsheets that stay tabular
+
+> **Landed.** `sheetgrid.py` splits a sheet into column bands and writes
+> `tables.sqlite3` beside the corpus markdown, one real table per
+> (sheet, band), and OnIt's `run_sql` queries it read-only. Measured on
+> `RF Q1.xlsx`: **15 tables, 0.038 s to parse, 0.015 s to write, 94 KB**,
+> against a text corpus that is unchanged at 34,384 chars in 15 blocks. The
+> arithmetic question this makes answerable -- "which iteration first brings
+> the exit criterion under tol" -- returns `iteration 10, exit_crit 0.000512`,
+> which no chunk of the markdown contains.
+>
+> Two things the measurement changed:
+>
+> * **The band gap is 1, not 2.** Secant Method gutters with a single blank
+>   column where the other four sheets use two, so a threshold of 2 merged its
+>   three tables into one 26-column table with `iteration` in the header three
+>   times. Over-splitting yields two queryable tables; under-splitting yields
+>   one wrong one.
+> * **The unit of replacement is the source, not the database.** Rebuilding
+>   `tables.sqlite3` on every ingest call meant uploading a deck deleted the
+>   workbook's tables from a corpus that still held the workbook. The corpus
+>   directory is now the authority: a source whose corpus file is gone loses
+>   its tables, and every other source keeps them.
+
 
 **The problem is not storage.** Loading `RF Q1.xlsx` into sqlite took 0.04 s
 and 72 KB on stdlib `sqlite3` (3.53.1, FTS5 compiled in). `duckdb` is not
@@ -169,6 +208,16 @@ current blocks it is hopeless. This is the highest-value item in the plan.
 
 ## 4. Phase 2 -- source code as symbols
 
+> **Landed.** `tables.py: symbols_in_file` / `find_symbols`, exposed as
+> `find_symbol`. Nested definitions carry their qualified name
+> (`ToolBridgeProcessor._make_tool`), and a `def` inside an `if` -- the shape
+> every conditionally-registered MCP tool in this repo uses -- is found rather
+> than skipped. On `mcp_bridge.py`: 2,054 lines, **67 symbols**, `_cap_for_model`
+> located with its line range, signature and docstring. A fragment ranks:
+> "cap for model" finds it, and an exact name scores 100 against a fragment's
+> 60, so a name beats a guess.
+
+
 `ast` is in the standard library and is enough. 65 files → **951 symbols,
 1.05 MB, 0.42 s**. Largest symbol 28.8 k chars, median 602.
 
@@ -188,10 +237,34 @@ this repo does not need.
 
 ### 3. Whole-document fallback needs a range, not a flag
 
+> **Landed.** `read_document(file, section=..., start=..., end=...)`. A section
+> is a `## locator` heading -- the same string a search result cites -- so
+> `section="sheet Bisection"` reads that whole part (701 chars) instead of the
+> document's first 8,000. Exact title wins over substring (`sheet Bisection`
+> never matches `sheet Bisection, rows 9-24`), an ambiguous name lists the
+> candidates instead of guessing, and a clipped read carries `next_start` and
+> says how much is left. `max_chars` is clamped to the caller's budget: a tool
+> that promises more than the bridge will deliver is the silent truncation
+> this reader exists to prevent.
+
+
 Measured on the five real documents: 3 of 5 fit under the 8,000-char tool cap,
 4 of 5 under ~32 k, and the workbook fits neither. So a `read_whole_document`
 tool must take `section=` or `start/end`. A flag-only version works on small
 files and silently fails on the ones that matter.
+
+**Should the cap come off?** No -- and this was measured, not assumed. The
+budget is now per tool (`config.result_chars_for`): 8,000 for a search page,
+48,000 for a whole document, and the server derives its own page size from the
+same variable so the tool cannot promise more than the bridge delivers. Running
+all 38 QA questions through the real page builder gives a worst-case
+`local_search` payload of **4,363 chars (Q12)** against an 8,000 ceiling -- **0
+of 38 over**. The cap is not clipping anything the corpus produces. Removing it
+would raise the cost of a long conversation against a ~1.5M-char endpoint
+ceiling to buy headroom that nothing currently uses. What *was* wrong, and is
+fixed, is a single ceiling applied to two differently-shaped results: the
+workbook is 35,025 chars, so `read_document` bounded at 8,000 could never return
+the file it was asked for.
 
 ### 4. The light graph, last
 
@@ -232,14 +305,15 @@ Phase 0, by contrast, is mechanical and is being done now.
 
 | phase | work | state |
 | ----- | ------------------------------------------------ | ------------ |
-| 0 | stable document id; prune stale twins; budget-derived k | **in progress** |
-| 1 | band-splitter → sqlite; read-only `run_sql` | planned |
-| 2 | AST symbol table; `find_symbol` | planned |
-| 3 | `read_document(section=...)` fallback | planned |
+| 0 | stable document id; prune stale twins; budget-derived k | **landed** |
+| 1 | band-splitter → sqlite; read-only `run_sql` | **landed** |
+| 2 | AST symbol table; `find_symbol` | **landed** |
+| 3 | `read_document(section=...)` fallback | **landed** |
 | 4 | entities/edges tables + recursive CTE | deferred |
 
 Phase 0 is the gate: every number in Phases 1-4 is measured on an index that
-is currently 74.5% duplicate.
+was 74.5% duplicate. That gate is now passed -- re-ingesting the sample folder
+adds no corpus file, and the second pass neither grows nor prunes.
 
 ---
 

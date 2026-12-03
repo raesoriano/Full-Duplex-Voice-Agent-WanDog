@@ -176,12 +176,65 @@ def test_reingest_is_stable(tmp: Path) -> None:
           r2.get("pruned_files") == [], r2.get("pruned_files"))
 
 
+# ---------------------------------------------------------------------------
+# 5. the prune is by document, not by filename
+# ---------------------------------------------------------------------------
+def test_prune_spares_a_same_named_document(tmp: Path) -> None:
+    print("\nprune: a different file with the same name is not a stale twin")
+
+    corpus = tmp / "corpus_samename"
+    corpus.mkdir()
+
+    def upload(blob: bytes, text: str):
+        d = tempfile.mkdtemp(prefix="unpack_")
+        path = os.path.join(d, "deck.pptx")
+        with open(path, "wb") as fh:
+            fh.write(blob)
+        doc = ingest.Document(source_path=path, kind="pptx")
+        doc.blocks.append(("slide 1", text))
+        ingest.write_text_corpus([doc], str(corpus))
+        return doc
+
+    first = upload(b"pretend this is a deck", "text")
+    n1 = len(os.listdir(corpus))
+    check("the first deck is written", n1 == 1, os.listdir(corpus))
+
+    # Same name, different bytes: a second document, not a newer copy of the
+    # first. The stem matches, which is all the old prune looked at.
+    second = upload(b"different bytes entirely", "other")
+    files = sorted(os.listdir(corpus))
+    check("the two decks have different ids", first.id != second.id,
+          f"{first.id} vs {second.id}")
+    check("uploading it does not delete the first",
+          len(files) == 2, files)
+    check("the first deck's corpus file survives",
+          any(first.id[:8] in f for f in files), files)
+
+    # The header carries the id, so "whose file is this" is answerable.
+    keep = [f for f in files if first.id[:8] in f][0]
+    check("a corpus file names its own document",
+          ingest._corpus_owner_id(os.path.join(str(corpus), keep)) == first.id,
+          ingest._corpus_owner_id(os.path.join(str(corpus), keep)))
+
+    # A genuine stale twin -- same document, older id -- is still pruned.
+    stale = corpus / f"deck--deadbeef.md"
+    stale.write_text(f"# deck.pptx\n\nSource: /tmp/old/deck.pptx\n"
+                     f"Type: pptx\nDoc: {first.id}\n\n## slide 1\n\nold\n",
+                     encoding="utf-8")
+    upload(b"pretend this is a deck", "text")
+    check("an older copy of the SAME document is still pruned",
+          not stale.exists(), str(stale))
+    check("and the other document is still there",
+          len(os.listdir(corpus)) == 2, sorted(os.listdir(corpus)))
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="phase0_"))
     try:
         test_id_is_captured_at_parse_time(tmp)
         test_member_id_survives_source_deletion(tmp)
         test_prune_stale_twins(tmp)
+        test_prune_spares_a_same_named_document(tmp)
         test_reingest_is_stable(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

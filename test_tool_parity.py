@@ -30,6 +30,11 @@ EXPECTED = {
     "read_file", "write_file", "edit_file", "serve",
     "grep", "send_file", "github_repo", "search_document",
     "index_documents", "local_search",
+    # ME4-mixed phases 1-3. run_sql reads the spreadsheet tables written at
+    # ingest, find_symbol the AST symbol table, read_document one file by
+    # section or range. Named here for the same reason as the rest: a tool
+    # that disappears must fail this test rather than quietly leave the set.
+    "run_sql", "find_symbol", "read_document",
 }
 
 

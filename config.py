@@ -582,6 +582,40 @@ APPROVAL_MUTE_MAX_SECS = float(os.environ.get("WANDOG_APPROVAL_MUTE_MAX", 20))
 # 0 disables the cap (the old behaviour).
 MCP_MODEL_RESULT_CHARS = int(os.environ.get("WANDOG_MCP_MODEL_RESULT_CHARS", 8000))
 
+# A per-tool ceiling for the results that are legitimately larger than a
+# search page, and only for those.
+#
+# The 8,000 above is sized for a search page: a handful of short records the
+# model reads to answer a question. A WHOLE DOCUMENT is not that shape. Measured
+# on the ME4 corpus, the five real documents are 35,025 / 16,310 / 9,260 /
+# 8,710 / 6,252 chars -- the workbook alone is four times the cap, so
+# `read_document` bounded at 8,000 could never return the file it was asked for.
+# That is the failure Phase 3 exists to remove: the model asks for the document,
+# gets its first fifth, and concludes the rest does not exist.
+#
+# So the cap becomes per tool. Every tool not named here keeps the global
+# 8,000. A named tool gets its own ceiling, chosen from the measured size of
+# what it returns and still small against the endpoint's ~1.5M-char context:
+#
+#   read_document  48,000  -- the largest real document is 35,025, so this is
+#                            "the whole file" for every file in the corpus, with
+#                            headroom for one a little bigger. A read beyond it
+#                            still reports where it stopped and carries
+#                            next_start, so nothing is lost silently.
+#
+# 0 in this dict means "no cap for this tool".
+MCP_TOOL_RESULT_CHARS = {
+    "read_document": int(os.environ.get("WANDOG_MCP_READ_RESULT_CHARS", "48000")),
+}
+
+
+def result_chars_for(tool: str) -> int:
+    """The character ceiling for one tool's result. 0 means no cap."""
+    if tool and tool in MCP_TOOL_RESULT_CHARS:
+        return MCP_TOOL_RESULT_CHARS[tool]
+    return MCP_MODEL_RESULT_CHARS
+
+
 # Search retries. OnIt's news branch calls ddgs once and turns any exception
 # into {"error": "Search failed: No results found."} -- ddgs RAISES rather than
 # returning an empty list when its aggregator is rate-limited, which measured
@@ -982,7 +1016,26 @@ TOOLS_SYSTEM_PROMPT = (
     "When you write a file, always pass `path`, and put it in the call before "
     "the content. A very long file may not fit in one reply: if a write is cut "
     "off, do not repeat the same call -- write the first part with "
-    "mode=\"write\", then add the rest with further calls using mode=\"append\"."
+    "mode=\"write\", then add the rest with further calls using mode=\"append\". "
+    # Which reader to reach for. Every one of these existed before the
+    # instruction did, and the model still answered a question about one column
+    # of a spreadsheet by reading prose chunks -- because a passage is what
+    # `local_search` returns and nothing said a table was available. Naming the
+    # tool in the description is not enough either: the description is read
+    # once, when the tool list is built, and the decision is made later.
+    "A spreadsheet is available two ways. `local_search` returns its text, "
+    "which is right for \"what is this sheet about\". `run_sql` queries it as "
+    "real tables, which is right for anything with an arithmetic answer: "
+    "\"which iteration first comes under tolerance\", \"which sheet converges "
+    "fastest\", \"what does row 12 hold\". Start with `SELECT * FROM _catalog` "
+    "to see the tables, their sheets and their columns. "
+    "For source code, `find_symbol` looks a definition up by name; `grep` "
+    "searches text and returns call sites as well. "
+    "When a search result names a document and you need more of it than the "
+    "excerpt, call `read_document` with that document's `file` and the "
+    "`location` as `section` -- that reads the whole part, not the first "
+    "few thousand characters, and it is the right move before saying a "
+    "document does not contain something."
 )
 
 

@@ -1,0 +1,825 @@
+diff --git a/src/mcp/servers/tasks/local/search/mcp_server.py b/src/mcp/servers/tasks/local/search/mcp_server.py
+index 739c062..cca9724 100644
+--- a/src/mcp/servers/tasks/local/search/mcp_server.py
++++ b/src/mcp/servers/tasks/local/search/mcp_server.py
+@@ -58,6 +58,16 @@ try:
+ except ImportError:
+     from mcp.servers.tasks.shared import uvicorn_config
+ 
++# The three readers that are not ranked retrieval: SQL over a spreadsheet, a
++# symbol lookup over source, and a ranged read of one document.
++try:
++    from . import tables as tables_mod
++except ImportError:  # pragma: no cover
++    try:
++        import tables as tables_mod
++    except ImportError:
++        tables_mod = None
++
+ try:
+     from .toolkit import (LocalSearchIndex, DEFAULT_CHUNK_SIZE,
+                           DEFAULT_CHUNK_OVERLAP, MAX_DOCUMENT_SUMMARIES,
+@@ -647,6 +657,258 @@ def _local_search_impl(
+         return json.dumps({"error": str(e), "query": query, "status": "error"})
+ 
+ 
++def _result_budget() -> int:
++    """The character budget the caller will accept for one tool result.
++
++    WanDog sets ``WANDOG_MCP_MODEL_RESULT_CHARS`` and truncates at it in
++    ``mcp_bridge._cap_for_model``. The server reads the same variable rather
++    than holding a second opinion: a page sized to 8000 while the bridge cuts
++    at another number is a page shortened twice, and the second cut is the one
++    that hides results. 0 disables the cap.
++    """
++    try:
++        value = int(os.environ.get("WANDOG_MCP_MODEL_RESULT_CHARS", "8000"))
++    except (TypeError, ValueError):
++        return 8000
++    return value if value > 0 else 8000
++
++
++# =============================================================================
++# THE THREE READERS THAT ARE NOT RANKED RETRIEVAL
++# =============================================================================
++
++def _corpus_dir_for(path: str = "", data_path: str = "") -> str:
++    """The corpus a reader should look in, resolved the way search resolves it.
++
++    Same order as ``_local_search_impl``: an explicit ``path``, then the
++    session's jail, then DOCUMENTS_PATH. Keeping the two in one place is the
++    point -- a reader that looked somewhere else would answer about a different
++    corpus than the one ``local_search`` just ranked.
++    """
++    if path:
++        base = _session_base(data_path)
++        return _validate_corpus_path(path, base)
++    base = _session_base(data_path)
++    corpus = _default_corpus(base)
++    return corpus or base
++
++
++def _tables_path(corpus: str) -> str:
++    return os.path.join(corpus, tables_mod.TABLES_FILENAME if tables_mod
++                        else "tables.sqlite3")
++
++
++RUN_SQL_DESCRIPTION = """Run one read-only SQL query over the spreadsheets in the corpus.
++
++Spreadsheets are ingested twice: as text (for `local_search`) and as real
++tables here, one table per sheet AND per column band, because a worked sheet
++holds three problems side by side. Columns are named from the header the
++author wrote -- `iteration`, `a`, `b`, `c`, `f_a`, `exit_crit`,
++`exit_crit_lt_tol` -- and every table carries a `row_no` that matches the
++sheet's row number, so a result can be cited.
++
++Use this instead of `local_search` when the answer is arithmetic or a
++comparison across rows: "which iteration first brings the exit criterion under
++tol", "which sheet converges fastest", "what does row 12 hold". A passage
++cannot answer those; a column can.
++
++Args:
++- query: one SELECT, WITH or EXPLAIN statement (required). One statement only.
++- path: corpus directory (default: the session's corpus)
++- limit: max rows returned (default 200, max 5000)
++- data_path: session working directory (set by the harness)
++
++Read `_catalog` first to learn the table and column names -- it lists every
++table, its source file, sheet, band and columns. `_setup` holds the parameter
++block above each table (problem statement, `tol`, `max_iter`, `f(x)`), which is
++what distinguishes the three bands of one sheet.
++
++Returns JSON: {sql, columns, rows, row_count, truncated, status}"""
++
++FIND_SYMBOL_DESCRIPTION = """Find a Python definition by name, without grepping for it.
++
++A ranked lookup over a symbol table built from the corpus: every function,
++async function and class, nested ones under their qualified name
++(`_Bridge._make_tool`), with file, line range, signature and the first line of
++the docstring. Use it when the question is "where is X defined" or "what
++arguments does X take" -- `grep` answers a different question, returning every
++call site as well as the definition.
++
++Args:
++- query: name or fragment (required). "cap for model" finds `_cap_for_model`.
++- path: directory to scan (default: the session's corpus)
++- limit: max matches (default 20)
++- kind: optional filter -- "function", "async function" or "class"
++- data_path: session working directory (set by the harness)
++
++Returns JSON: {query, root, files, symbols, matches: [{name, qualname, kind,
++path, start_line, end_line, signature, docstring, score}], total_matches}"""
++
++READ_DOCUMENT_DESCRIPTION = """Read one document from the corpus -- whole, by section, or by range.
++
++The fallback that prevents a split-context answer. Retrieval names a document;
++this reads it. Corpus files are markdown with `## <locator>` headings (`##
++page 12`, `## slide 7`, `## sheet Bisection`), so a section is exactly the
++locator a search result cited, and naming it returns that whole part.
++
++Args:
++- file: document name or path (required). A bare name matches any corpus file
++  with that stem, so a search result's `file` can be passed back unchanged.
++- section: a locator, e.g. "page 12", "slide 7", "sheet Bisection" (optional).
++  Exact title first, then a unique substring; an ambiguous name is an error
++  that lists the candidates rather than a guess.
++- start / end: character offsets, used when no section is named. 0 end means
++  "to the end".
++- max_chars: bound on the returned text (default: the caller's budget). A read
++  that is cut says where it stopped and carries `next_start`.
++- path: corpus directory (default: the session's corpus)
++- data_path: session working directory (set by the harness)
++
++Returns JSON: {file, section, start, end, chars, total_chars,
++sections: [{title, chars}], text, next_start?, note?, status}"""
++
++
++def _run_sql_impl(query: str = "", path: str = "",
++                  limit: int = 200, data_path: str = "") -> str:
++    if err := _validate_required(query=query):
++        return err
++    if tables_mod is None:
++        return json.dumps({"error": "the tables module is not installed",
++                           "status": "error"})
++    try:
++        corpus = _corpus_dir_for(path, data_path)
++    except ValueError as exc:
++        return json.dumps({"error": str(exc), "status": "error"})
++    db_path = _tables_path(corpus)
++    if not os.path.exists(db_path):
++        return json.dumps({
++            "error": f"no spreadsheets in {corpus}",
++            "hint": ("tables.sqlite3 is written when a workbook or CSV is "
++                     "ingested; run index_documents on a corpus with one"),
++            "status": "error"})
++    try:
++        result = tables_mod.query(db_path, query, limit=limit,
++                                  max_chars=_result_budget())
++    except ValueError as exc:
++        return json.dumps({"error": str(exc), "query": query,
++                           "status": "error"})
++    except Exception as exc:  # noqa: BLE001 - a sqlite error is a sentence
++        return json.dumps({"error": f"{type(exc).__name__}: {exc}",
++                           "query": query, "status": "error"})
++    result["status"] = "success"
++    return json.dumps(result, ensure_ascii=False, default=str)
++
++
++def _find_symbol_impl(query: str = "", path: str = "",
++                      limit: int = 20, kind: str = "",
++                      data_path: str = "") -> str:
++    if err := _validate_required(query=query):
++        return err
++    if tables_mod is None:
++        return json.dumps({"error": "the tables module is not installed",
++                           "status": "error"})
++    try:
++        root = _corpus_dir_for(path, data_path)
++    except ValueError as exc:
++        return json.dumps({"error": str(exc), "status": "error"})
++    if not os.path.isdir(root):
++        return json.dumps({"error": f"not a directory: {root}",
++                           "status": "error"})
++    try:
++        result = tables_mod.find_symbols(root, query, limit=limit, kind=kind)
++    except Exception as exc:  # noqa: BLE001
++        return json.dumps({"error": f"{type(exc).__name__}: {exc}",
++                           "status": "error"})
++    if not result.get("matches"):
++        result["note"] = ("no definition matched; grep searches call sites and "
++                          "text, which is the other half of the question")
++    result["status"] = "success"
++    return json.dumps(result, ensure_ascii=False, default=str)
++
++
++def _resolve_document(name: str, corpus: str) -> str:
++    """The corpus file ``name`` refers to, or ValueError listing candidates.
++
++    A search result's ``file`` is a path the model can pass straight back, so
++    an existing path wins. A bare name is matched on the stem because the
++    corpus names carry a content hash (``RF_Q1--95290d66.md``) that the model
++    has no reason to remember.
++    """
++    candidate = os.path.expanduser(name)
++    if os.path.isabs(candidate) and os.path.isfile(candidate):
++        return candidate
++    in_corpus = os.path.join(corpus, candidate)
++    if os.path.isfile(in_corpus):
++        return in_corpus
++    if not os.path.isdir(corpus):
++        raise ValueError(f"corpus directory does not exist: {corpus}")
++    wanted = os.path.basename(name).casefold()
++    stem = os.path.splitext(wanted)[0]
++    found = []
++    for entry in sorted(os.listdir(corpus)):
++        path = os.path.join(corpus, entry)
++        if not os.path.isfile(path):
++            continue
++        base = entry.casefold()
++        if base == wanted or os.path.splitext(base)[0] == stem:
++            found.append(path)
++        elif base.startswith(stem + "--"):
++            found.append(path)
++    if len(found) == 1:
++        return found[0]
++    if not found:
++        raise ValueError(f"no document named {name!r} in {corpus}")
++    raise ValueError("ambiguous document {!r}; candidates: {}".format(
++        name, ", ".join(os.path.basename(p) for p in found[:8])))
++
++
++def _read_document_impl(file: str = "", section: str = "",
++                        start: int = 0, end: int = 0, max_chars: int = 0,
++                        path: str = "", data_path: str = "") -> str:
++    if err := _validate_required(file=file):
++        return err
++    if tables_mod is None:
++        return json.dumps({"error": "the tables module is not installed",
++                           "status": "error"})
++    try:
++        corpus = _corpus_dir_for(path, data_path)
++        target = _resolve_document(file, corpus)
++    except ValueError as exc:
++        return json.dumps({"error": str(exc), "file": file, "status": "error"})
++    try:
++        with open(target, "r", encoding="utf-8", errors="replace") as fh:
++            text = fh.read()
++    except OSError as exc:
++        return json.dumps({"error": f"{type(exc).__name__}: {exc}",
++                           "file": target, "status": "error"})
++    try:
++        payload = tables_mod.read_range(text, section=section,
++                                       start=start, end=end)
++    except ValueError as exc:
++        return json.dumps({"error": str(exc), "file": target,
++                           "status": "error"})
++    # Clamped, not honoured blindly. The bridge cuts every tool result at
++    # WANDOG_MCP_MODEL_RESULT_CHARS on its way to the model, so a caller that
++    # asked for more than the budget would get a page this tool believed it had
++    # delivered in full and the model never saw the end of -- the exact silent
++    # truncation this reader exists to prevent. The budget is the ceiling, and
++    # a request above it is answered with a note rather than a lie.
++    budget = _result_budget()
++    asked = int(max_chars or 0)
++    note = ""
++    if asked > 0 and asked > budget:
++        note = (f"max_chars={asked} exceeds the caller's budget of {budget}; "
++                f"the read was bounded at {budget}")
++    effective = min(asked, budget) if asked > 0 else budget
++    payload = tables_mod.clip_read(payload, effective)
++    if note:
++        payload["note"] = (note + "; " + payload["note"]) if payload.get(
++            "note") else note
++    payload["file"] = target
++    payload["status"] = "success"
++    return json.dumps(payload, ensure_ascii=False, default=str)
++
++
+ # Tool descriptions live here as constants because tools/mcp_server.py re-registers
+ # the same two tools on the consolidated server the web UI talks to. Duplicated
+ # prose drifts: the retrieval guidance below was added here and the copy over
+@@ -700,6 +962,50 @@ mode="context" to pull the relevant passages out of a specific file; reserve
+ 
+ # Register as MCP tools only when local search is not disabled
+ if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
++    @mcp.tool(
++        title="Run SQL on Corpus Tables",
++        description=RUN_SQL_DESCRIPTION,
++    )
++    def run_sql(
++        query: str = "",
++        path: str = "",
++        limit: int = 200,
++        data_path: str = "",
++    ) -> str:
++        return _run_sql_impl(query=query, path=path, limit=limit,
++                             data_path=data_path)
++
++    @mcp.tool(
++        title="Find Symbol",
++        description=FIND_SYMBOL_DESCRIPTION,
++    )
++    def find_symbol(
++        query: str = "",
++        path: str = "",
++        limit: int = 20,
++        kind: str = "",
++        data_path: str = "",
++    ) -> str:
++        return _find_symbol_impl(query=query, path=path, limit=limit,
++                                 kind=kind, data_path=data_path)
++
++    @mcp.tool(
++        title="Read Document",
++        description=READ_DOCUMENT_DESCRIPTION,
++    )
++    def read_document(
++        file: str = "",
++        section: str = "",
++        start: int = 0,
++        end: int = 0,
++        max_chars: int = 0,
++        path: str = "",
++        data_path: str = "",
++    ) -> str:
++        return _read_document_impl(file=file, section=section, start=start,
++                                   end=end, max_chars=max_chars, path=path,
++                                   data_path=data_path)
++
+     @mcp.tool(
+         title="Index Local Documents",
+         description=INDEX_DOCUMENTS_DESCRIPTION,
+diff --git a/src/mcp/servers/tasks/local/search/tables.py b/src/mcp/servers/tasks/local/search/tables.py
+new file mode 100644
+index 0000000..a855c47
+--- /dev/null
++++ b/src/mcp/servers/tasks/local/search/tables.py
+@@ -0,0 +1,412 @@
++'''
++# Copyright 2025 Rowel Atienza. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++Readers for the three retrieval shapes that are not passages.
++
++``local_search`` answers "which passage talks about X". Three common questions
++have no such passage, and answering them by ranking chunks is answering a
++different question:
++
++  run_sql        "which iteration first brings the exit criterion under tol"
++                 -- a comparison across 20 rows of one column. The rows are in
++                 ``tables.sqlite3``, written beside the corpus by the ingester.
++
++  find_symbol    "where is ``_cap_for_model`` defined" -- a lookup in a symbol
++                 table, not a grep whose answer is 40 call sites.
++
++  read_document  "read all of section 4" -- a range, not the first 8,000 chars.
++                 The fallback that stops a split-context answer: retrieval
++                 names the document, then the document is read whole.
++
++No new dependency. sqlite3 and ast are both in the standard library, and both
++were measured on this box before being used: 15 tables from a five-sheet
++workbook in 0.015 s, 951 symbols from 65 files in 0.42 s.
++'''
++
++import ast
++import json
++import os
++import re
++import sqlite3
++from typing import Any, Dict, Iterable, List, Optional, Tuple
++
++TABLES_FILENAME = "tables.sqlite3"
++SYMBOLS_FILENAME = "symbols.json"
++
++# Statements a reader may run. Everything else -- ATTACH, PRAGMA, DROP, INSERT,
++# a second statement after a semicolon -- is refused before sqlite sees it.
++#
++# The database sits inside a corpus directory that the model can also write to
++# with ``write_file``, so "read-only" cannot be a promise the connection keeps
++# on its own. Three layers, deliberately: this guard, ``mode=ro`` on the URI,
++# and ``PRAGMA query_only``. Any one of them would do for an honest caller; all
++# three are here because the caller is a language model.
++_ALLOWED_START = ("select", "with", "explain")
++_FORBIDDEN = re.compile(
++    r"\b(attach|detach|pragma|insert|update|delete|drop|alter|create|"
++    r"replace|vacuum|reindex|load_extension|writefile|readfile)\b", re.I)
++
++
++def guard_sql(sql: str) -> str:
++    """The statement, or ValueError with a sentence saying why not."""
++    text = (sql or "").strip()
++    if not text:
++        raise ValueError("empty query")
++    body = text[:-1].rstrip() if text.endswith(";") else text
++    if ";" in body:
++        raise ValueError("one statement per call: the query contains a second ';'")
++    lowered = body.lstrip().lower()
++    if not lowered.startswith(_ALLOWED_START):
++        raise ValueError("read-only: a query must start with SELECT, WITH or EXPLAIN")
++    match = _FORBIDDEN.search(body)
++    if match:
++        raise ValueError(f"read-only: {match.group(1).upper()} is not allowed here")
++    return body
++
++
++def open_readonly(db_path: str) -> sqlite3.Connection:
++    if not os.path.exists(db_path):
++        raise ValueError(
++            f"no table database at {db_path}; the corpus holds no spreadsheet")
++    uri = "file:{}?mode=ro".format(os.path.abspath(db_path))
++    conn = sqlite3.connect(uri, uri=True)
++    conn.row_factory = sqlite3.Row
++    try:
++        conn.execute("PRAGMA query_only=1")
++    except sqlite3.DatabaseError:
++        pass
++    return conn
++
++
++def catalog(db_path: str) -> List[Dict[str, Any]]:
++    """Every table in the database, with its columns. Empty if none."""
++    if not os.path.exists(db_path):
++        return []
++    conn = open_readonly(db_path)
++    try:
++        rows = conn.execute(
++            "SELECT table_name, source, sheet, band, cols, header_row, "
++            "columns, rows FROM _catalog ORDER BY source, sheet, band"
++        ).fetchall()
++    except sqlite3.DatabaseError:
++        return []
++    finally:
++        conn.close()
++    out = []
++    for row in rows:
++        entry = dict(zip(row.keys(), tuple(row)))
++        try:
++            entry["columns"] = json.loads(entry.get("columns") or "[]")
++        except (ValueError, TypeError):
++            pass
++        out.append(entry)
++    return out
++
++
++def query(db_path: str, sql: str, limit: int = 200,
++          max_chars: int = 0) -> Dict[str, Any]:
++    """Run one read-only statement. Rows come back as dicts, plus the SQL run.
++
++    ``max_chars`` bounds the rendered result the way the tool budget does, and
++    a page that was shortened says so. 0 means no bound -- the caller's cap is
++    the only ceiling then.
++    """
++    statement = guard_sql(sql)
++    conn = open_readonly(db_path)
++    try:
++        cursor = conn.execute(statement)
++        columns = [d[0] for d in (cursor.description or [])]
++        fetched = cursor.fetchmany(max(1, min(int(limit or 200), 5000)))
++        rows = [dict(zip(columns, tuple(r))) for r in fetched]
++        more = cursor.fetchone() is not None
++    finally:
++        conn.close()
++
++    out = {"sql": statement, "columns": columns, "rows": rows,
++           "row_count": len(rows), "truncated": more}
++    if max_chars and max_chars > 0:
++        text = json.dumps(out, ensure_ascii=False, default=str)
++        while len(text) > max_chars and len(out["rows"]) > 1:
++            out["rows"] = out["rows"][: max(1, len(out["rows"]) // 2)]
++            out["row_count"] = len(out["rows"])
++            out["truncated"] = True
++            out["note"] = (f"rows cut to fit {max_chars} chars; "
++                           f"narrow the query or add LIMIT")
++            text = json.dumps(out, ensure_ascii=False, default=str)
++    return out
++
++
++# =============================================================================
++# SYMBOLS
++# =============================================================================
++
++# Directories never worth walking for source. The first three are the ones a
++# corpus actually contains; the rest are the reason a scan of "the corpus"
++# takes 40 s on a machine that has a venv inside it.
++_SKIP_DIRS = frozenset({
++    ".git", ".venv", "venv", "node_modules", "__pycache__", ".mypy_cache",
++    ".pytest_cache", ".ruff_cache", "site-packages", ".local_search",
++    "dist", "build", ".tox", ".eggs",
++})
++_SOURCE_EXT = {".py": "python"}
++_MAX_SOURCE_BYTES = 2 * 1024 * 1024
++
++
++def _symbol_doc(node) -> str:
++    """The first paragraph of a docstring, on one line."""
++    raw = ast.get_docstring(node) or ""
++    if not raw:
++        return ""
++    para = re.split(r"\n\s*\n", raw.strip(), maxsplit=1)[0]
++    return re.sub(r"\s+", " ", para).strip()[:300]
++
++
++def _signature(node) -> str:
++    """``name(a, b=1)`` -- the call shape, without the body."""
++    try:
++        args = ast.unparse(node.args)
++    except Exception:
++        args = ""
++    prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
++    if isinstance(node, ast.ClassDef):
++        prefix = "class "
++    return f"{prefix}{node.name}({args})" if args else f"{prefix}{node.name}()"
++
++
++def symbols_in_file(path: str) -> List[Dict[str, Any]]:
++    """Every top-level and nested function/class in one Python file.
++
++    Nested definitions carry their qualified name (``_Bridge._make_tool``), so
++    "where is that method" is one lookup even when the name is common.
++    """
++    try:
++        if os.path.getsize(path) > _MAX_SOURCE_BYTES:
++            return []
++        with open(path, "r", encoding="utf-8", errors="replace") as fh:
++            source = fh.read()
++    except OSError:
++        return []
++    try:
++        tree = ast.parse(source)
++    except (SyntaxError, ValueError):
++        return []
++
++    found: List[Dict[str, Any]] = []
++
++    def walk(node, prefix: str) -> None:
++        for child in ast.iter_child_nodes(node):
++            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef,
++                                  ast.ClassDef)):
++                qualname = f"{prefix}{child.name}"
++                kind = "class" if isinstance(child, ast.ClassDef) else (
++                    "async function"
++                    if isinstance(child, ast.AsyncFunctionDef) else "function")
++                found.append({
++                    "name": child.name,
++                    "qualname": qualname,
++                    "kind": kind,
++                    "path": path,
++                    "start_line": getattr(child, "lineno", 0),
++                    "end_line": getattr(child, "end_lineno", 0) or 0,
++                    "signature": _signature(child),
++                    "docstring": _symbol_doc(child),
++                })
++                walk(child, qualname + ".")
++            elif isinstance(child, (ast.If, ast.Try, ast.With, ast.For,
++                                    ast.While)):
++                # A decorator-guarded registration -- the shape every MCP tool
++                # in this repo uses -- is a def inside an `if`, and skipping
++                # these blocks made half the tools invisible to the scan.
++                walk(child, prefix)
++
++    walk(tree, "")
++    return found
++
++
++def walk_sources(root: str) -> Iterable[str]:
++    """Python files under ``root``, skipping the directories that are noise."""
++    for dirpath, dirnames, filenames in os.walk(root):
++        dirnames[:] = sorted(d for d in dirnames
++                             if d not in _SKIP_DIRS and not d.startswith("."))
++        for name in sorted(filenames):
++            if os.path.splitext(name)[1].lower() in _SOURCE_EXT:
++                yield os.path.join(dirpath, name)
++
++
++def build_symbols(root: str) -> List[Dict[str, Any]]:
++    out: List[Dict[str, Any]] = []
++    for path in walk_sources(root):
++        out.extend(symbols_in_file(path))
++    return out
++
++
++def _score_symbol(symbol: Dict[str, Any], query: str) -> int:
++    """How well a symbol answers ``query``. 0 means it does not.
++
++    Ranked rather than filtered because the useful query is usually a fragment:
++    "cap for model" should find ``_cap_for_model``, and exact matching would
++    return nothing.
++    """
++    q = query.strip().lower()
++    if not q:
++        return 1
++    name = symbol.get("name", "").lower()
++    qual = symbol.get("qualname", "").lower()
++    doc = (symbol.get("docstring") or "").lower()
++    if q == name or q == qual:
++        return 100
++    if name.startswith(q) or qual.endswith("." + q):
++        return 80
++    if q in name or q in qual:
++        return 60
++    words = [w for w in re.split(r"[\s_.\-]+", q) if len(w) > 2]
++    if words and all(w in qual for w in words):
++        return 40
++    if words and sum(1 for w in words if w in doc) == len(words):
++        return 20
++    if words and any(w in doc for w in words):
++        return 10
++    return 0
++
++
++def find_symbols(root: str, query: str, limit: int = 20,
++                 kind: str = "") -> Dict[str, Any]:
++    """Ranked symbol lookup. Returns the matches and the scan size."""
++    symbols = build_symbols(root)
++    kind = (kind or "").strip().lower()
++    if kind:
++        symbols = [s for s in symbols if s["kind"].startswith(kind)]
++    ranked = [(s, _score_symbol(s, query)) for s in symbols]
++    hits = [(s, score) for s, score in ranked if score > 0]
++    hits.sort(key=lambda pair: (-pair[1], len(pair[0]["name"]),
++                                pair[0]["qualname"]))
++    matches = []
++    for symbol, score in hits[:max(1, min(int(limit or 20), 200))]:
++        entry = dict(symbol)
++        entry["score"] = score
++        entry["path"] = os.path.relpath(symbol["path"], root)
++        matches.append(entry)
++    return {"query": query, "root": root, "files": len(
++        {s["path"] for s in symbols}), "symbols": len(symbols),
++        "matches": matches, "total_matches": len(hits)}
++
++
++# =============================================================================
++# DOCUMENT SECTIONS
++# =============================================================================
++
++# A corpus file is markdown with ``## <locator>`` headings, because that is how
++# the ingester carries a page/slide/sheet pointer into the text the indexer
++# chunks. So a section is a heading, and a range is between two of them.
++_HEADING_RE = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.M)
++
++
++def sections_of(text: str) -> List[Dict[str, Any]]:
++    """``[{title, start, end, chars}]`` -- offsets into ``text``.
++
++    ``start`` is the offset of the heading line itself, so reading a section
++    includes the heading and a citation can quote it.
++    """
++    marks = list(_HEADING_RE.finditer(text))
++    out = []
++    for index, match in enumerate(marks):
++        start = match.start()
++        end = marks[index + 1].start() if index + 1 < len(marks) else len(text)
++        out.append({"title": match.group(1), "start": start, "end": end,
++                    "chars": end - start})
++    return out
++
++
++def find_section(text: str, wanted: str) -> Optional[Dict[str, Any]]:
++    """The section a question names, by exact title then by substring.
++
++    Exact first: "page 1" must not match "page 10", which is the same boundary
++    rule the locator ranking needed. Substring second, case-insensitively, and
++    only when exactly one section matches -- two matches is an ambiguity the
++    caller should see, not a coin flip.
++    """
++    sections = sections_of(text)
++    if not sections:
++        return None
++    target = (wanted or "").strip()
++    if not target:
++        return None
++    for section in sections:
++        if section["title"].strip() == target:
++            return section
++    lowered = target.lower()
++    loose = [s for s in sections if lowered in s["title"].lower()]
++    if len(loose) == 1:
++        return loose[0]
++    if len(loose) > 1:
++        raise ValueError(
++            "ambiguous section {!r}; it matches {}".format(
++                target, ", ".join(repr(s["title"]) for s in loose[:6])))
++    return None
++
++
++def read_range(text: str, section: str = "", start: int = 0,
++               end: int = 0) -> Dict[str, Any]:
++    """A slice of a document, with enough context to ask for another one.
++
++    ``section`` wins over ``start``/``end`` when both are given, because a
++    named section is what the caller meant and an offset it guessed. Offsets
++    are character offsets, 0-based, ``end`` exclusive; 0 means "to the end".
++    """
++    total = len(text)
++    sections = sections_of(text)
++    chosen = find_section(text, section) if section else None
++    if section and chosen is None:
++        raise ValueError(
++            "no section {!r} in this document; sections are: {}".format(
++                section, "; ".join(s["title"] for s in sections[:20]) or "none"))
++
++    if chosen is not None:
++        lo, hi = chosen["start"], chosen["end"]
++    else:
++        lo = max(0, int(start or 0))
++        hi = total if not end else min(total, max(lo, int(end)))
++
++    body = text[lo:hi]
++    return {
++        "section": chosen["title"] if chosen else "",
++        "start": lo, "end": hi, "chars": len(body), "total_chars": total,
++        "sections": [{"title": s["title"], "chars": s["chars"]} for s in sections],
++        "text": body,
++    }
++
++
++def clip_read(payload: Dict[str, Any], max_chars: int) -> Dict[str, Any]:
++    """Bound a read to ``max_chars`` without losing where it stopped.
++
++    A read that is cut silently is worse than one that refuses: the model
++    concludes the document ended. So the payload keeps ``next_start``, and the
++    caller can ask for the rest with one more call.
++    """
++    if not max_chars or max_chars <= 0:
++        return payload
++    text = payload.get("text") or ""
++    if len(text) <= max_chars:
++        return payload
++    cut = payload["start"] + max_chars
++    payload = dict(payload)
++    payload["text"] = text[:max_chars]
++    payload["chars"] = max_chars
++    payload["end"] = cut
++    payload["next_start"] = cut
++    payload["note"] = (f"read stopped at {max_chars} chars; the document "
++                       f"continues to {payload['total_chars']}. Call again "
++                       f"with start={cut} for the rest, or name a section.")
++    return payload
+diff --git a/src/mcp/servers/tasks/tools/mcp_server.py b/src/mcp/servers/tasks/tools/mcp_server.py
+index 191d968..c3871f6 100644
+--- a/src/mcp/servers/tasks/tools/mcp_server.py
++++ b/src/mcp/servers/tasks/tools/mcp_server.py
+@@ -464,8 +464,14 @@ def search_document(
+ from src.mcp.servers.tasks.local.search.mcp_server import (
+     INDEX_DOCUMENTS_DESCRIPTION,
+     LOCAL_SEARCH_DESCRIPTION,
++    RUN_SQL_DESCRIPTION,
++    FIND_SYMBOL_DESCRIPTION,
++    READ_DOCUMENT_DESCRIPTION,
+     index_documents as _index_documents,
+     local_search as _local_search,
++    run_sql as _run_sql,
++    find_symbol as _find_symbol,
++    read_document as _read_document,
+ )
+ 
+ if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
+@@ -488,6 +494,56 @@ if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
+             status_only=status_only, data_path=data_path,
+         )
+ 
++    @mcp.tool(
++        title="Run SQL on Corpus Tables",
++        description=RUN_SQL_DESCRIPTION,
++    )
++    def run_sql(
++        query: str = "",
++        path: str = "",
++        limit: int = 200,
++        data_path: str = "",
++    ) -> str:
++        if err := _validate_required(query=query):
++            return err
++        return _run_sql(query=query, path=path, limit=limit,
++                        data_path=data_path)
++
++    @mcp.tool(
++        title="Find Symbol",
++        description=FIND_SYMBOL_DESCRIPTION,
++    )
++    def find_symbol(
++        query: str = "",
++        path: str = "",
++        limit: int = 20,
++        kind: str = "",
++        data_path: str = "",
++    ) -> str:
++        if err := _validate_required(query=query):
++            return err
++        return _find_symbol(query=query, path=path, limit=limit, kind=kind,
++                            data_path=data_path)
++
++    @mcp.tool(
++        title="Read Document",
++        description=READ_DOCUMENT_DESCRIPTION,
++    )
++    def read_document(
++        file: str = "",
++        section: str = "",
++        start: int = 0,
++        end: int = 0,
++        max_chars: int = 0,
++        path: str = "",
++        data_path: str = "",
++    ) -> str:
++        if err := _validate_required(file=file):
++            return err
++        return _read_document(file=file, section=section, start=start,
++                              end=end, max_chars=max_chars, path=path,
++                              data_path=data_path)
++
+     @mcp.tool(
+         title="Search Local Documents",
+         description=LOCAL_SEARCH_DESCRIPTION,

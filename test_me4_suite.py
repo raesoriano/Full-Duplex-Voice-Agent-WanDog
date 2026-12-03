@@ -68,6 +68,12 @@ SUITES = (
     ("test_upload_fix", "offline"),
     ("test_image_pdf_pptx", "offline"),
     ("test_captions", "offline"),
+    # ME4-mixed phases 0-3. Phase 0 pins the dedupe; phases 1-3 pin the
+    # spreadsheet tables, the symbol table and the ranged read. Both are
+    # entry-point scripts with their own main(), which is the shape this
+    # runner handles.
+    ("test_phase0_dedupe", "offline"),
+    ("test_phase123", "offline"),
 )
 
 # Suites that need a device, a network, or a live endpoint. They stay out of the

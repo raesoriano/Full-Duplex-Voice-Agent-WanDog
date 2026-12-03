@@ -96,3 +96,35 @@ Once the locator work is committed to OnIt upstream:
 
 Until then it is the only way CI can test retrieval without testing a checkout
 that is not what this laptop runs.
+
+## `onit-tables.patch` -- the three readers that are not ranked retrieval
+
+Applied **after** `onit-locators.patch`, to the same `11a70a2` checkout, because
+both touch `local/search/mcp_server.py`. It adds one module and three tools:
+
+| file | what |
+| ----------------------------------------- | ---------------------------------------------- |
+| `local/search/tables.py` (new) | `run_sql`'s guard + connection, the AST symbol scan, and the section/range reader |
+| `local/search/mcp_server.py` | `_result_budget`, the three implementations, the three registrations |
+| `tasks/tools/mcp_server.py` | the same three tools on the consolidated server WanDog spawns |
+
+`test_tool_parity.py` lists the three names in `EXPECTED`, so a checkout without
+this patch fails parity loudly instead of silently serving fourteen tools.
+
+Why the tools exist, in one line each:
+
+* `run_sql` -- a spreadsheet ingested as text cannot answer "which iteration
+  first comes under tol": the answer is a comparison across a column, and no
+  chunk contains it. The ingester writes `tables.sqlite3` beside the markdown,
+  one table per (sheet, column band). Read-only in three layers: a statement
+  guard, `mode=ro`, and `PRAGMA query_only`.
+* `find_symbol` -- `grep` answers "where is this name used"; a symbol table
+  answers "where is it defined" with a line range, a signature and a docstring.
+* `read_document` -- retrieval names a document; this reads it whole, by
+  section (`## page 12`, `## sheet Bisection`) or by offset range. A read that
+  is cut says where it stopped and carries `next_start`, which is the
+  difference between a partial answer and a wrong one.
+
+The budget is read from `WANDOG_MCP_MODEL_RESULT_CHARS`, which
+`mcp_bridge.py` now sets in the spawned server's environment, so a page cannot
+be sized to one number and cut at another.

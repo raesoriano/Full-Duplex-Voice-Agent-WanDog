@@ -79,6 +79,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 import config
+import sheetgrid
 
 logger = logging.getLogger(__name__)
 
@@ -280,21 +281,35 @@ class Document:
         return os.path.basename(self.source_path)
 
     def stale_corpus_files(self, dest_dir: str) -> list:
-        """Corpus files for this document that this write does NOT own.
+        """Corpus files for THIS document that this write does NOT own.
 
         A file whose stem matches but whose hash suffix differs is an older
         copy of the same document -- the residue of the path-keyed naming.
         Returned so a caller can report or prune them; never deleted here,
         because deleting corpus files is destructive and this property is
         called from places that must not have side effects.
+
+        "Same document" is decided by the ``Doc:`` id the corpus header now
+        carries, not by the filename stem. The stem is not an identity: two
+        different files called ``deck.pptx`` share one, and pruning on it
+        deleted a document that had just been ingested. Measured before this
+        check existed -- upload ``deck.pptx``, then upload a DIFFERENT file
+        with the same name, and the corpus went from two files back to one.
+        A file with no ``Doc:`` line is residue from before the header carried
+        an id, so it is still eligible; a file naming another id is not.
         """
         stem = _safe_stem(Path(self.name).stem or "document")
         keep = f"{stem}--{self.id[:8]}.md"
         out = []
         try:
             for p in Path(dest_dir).glob(f"{stem}--*.md"):
-                if p.name != keep:
-                    out.append(str(p))
+                if p.name == keep:
+                    continue
+                owner = _corpus_owner_id(str(p))
+                if owner and owner != self.id:
+                    # A different document that happens to share the name.
+                    continue
+                out.append(str(p))
         except OSError:
             return []
         return sorted(out)
@@ -1185,6 +1200,33 @@ def _titled(title: str, body: str) -> str:
     return f"{title}\n{body}"
 
 
+def _grid_rows(sheet) -> list:
+    """A sheet's cells as a list of rows, blanks as ``""``.
+
+    ``_extract_xlsx`` reads each sheet twice already -- once with values for
+    the blocks, once without them to tell "empty" from "unevaluated formula".
+    This is the same read as the first one, kept as cells rather than joined
+    into tab-separated text, because ``sheetgrid`` splits a sheet into bands
+    and a band boundary is a COLUMN. Joining first and splitting on tabs after
+    would make an empty cell indistinguishable from a missing one.
+
+    ``reset_dimensions()`` is called again on purpose: it is idempotent, and a
+    stale ``<dimension>`` hint is the defect that made five sheets read as one
+    row each. Trusting that the earlier call in this loop still applies would
+    reintroduce it the moment the order of statements changes.
+    """
+    try:
+        sheet.reset_dimensions()
+    except Exception:
+        pass
+    rows = []
+    for row_num, row in enumerate(sheet.iter_rows(values_only=True), 1):
+        if row_num > MAX_SHEET_ROWS:
+            break
+        rows.append(["" if c is None else c for c in row])
+    return rows
+
+
 def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
     """Every sheet, as ``sheet <title>`` blocks, with the sheets that failed named.
 
@@ -1236,6 +1278,15 @@ def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
             for locator, body in blocks:
                 doc.blocks.append((locator, body))
             produced[sheet.title] = len(blocks)
+            # The tabular copy. ``numbered`` holds (row number, tab-joined
+            # cells) and the band split needs the cells, not the join, so the
+            # rows are re-read here from the same sheet object -- one extra
+            # pass over data already in memory, no second open of the file.
+            if numbered:
+                grid_rows = _grid_rows(sheet)
+                if grid_rows:
+                    doc.meta.setdefault("grids", []).append(
+                        {"sheet": sheet.title, "rows": grid_rows})
     finally:
         wb.close()
 
@@ -1312,6 +1363,11 @@ def _extract_xls(doc: Document, path: str, _want_images: bool) -> None:
             doc.blocks.append((locator, body))
         if not blocks:
             doc.refusals.append(f"sheet {sheet.name}: no non-empty cells")
+        grid_rows = [[sheet.cell_value(r, c) for c in range(sheet.ncols)]
+                     for r in range(min(sheet.nrows, MAX_SHEET_ROWS))]
+        if grid_rows:
+            doc.meta.setdefault("grids", []).append(
+                {"sheet": sheet.name, "rows": grid_rows})
     doc.meta["sheets"] = [s.name for s in book.sheets()]
 
 
@@ -1351,6 +1407,13 @@ def _extract_csv(doc: Document, path: str, _want_images: bool) -> None:
         doc.blocks.append((f"sheet {Path(path).stem}",
                            _titled(Path(path).stem, _clean("\n".join(rows)))))
     doc.meta["rows"] = len(rows)
+    # A CSV is already one table with a header, so the band splitter is a
+    # no-op on it -- but it is the same reader, so it goes through the same
+    # path rather than a second one that can disagree.
+    if rows:
+        doc.meta.setdefault("grids", []).append({
+            "sheet": Path(path).stem,
+            "rows": [row.split("\t") for row in rows]})
 
 
 def _extract_text(doc: Document, path: str, _want_images: bool) -> None:
@@ -2278,6 +2341,26 @@ def ingest_paths(paths: Iterable[str], *, jail_dir: Optional[str] = None,
 # ---------------------------------------------------------------------------
 # Stage 6/7 -- write the text where the indexer will walk it
 # ---------------------------------------------------------------------------
+def _corpus_owner_id(path: str) -> str:
+    """The document id a corpus file names in its own header, or ``""``.
+
+    Written by ``write_text_corpus`` as ``Doc: <id>``, the third line of every
+    corpus file. It exists so that "which document is this file?" is a fact on
+    disk rather than an inference from the filename -- the inference that let
+    one ``deck.pptx`` delete another. Files written before the line existed
+    return ``""``, which the prune treats as "unknown, still eligible".
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(400)
+    except OSError:
+        return ""
+    for line in head.splitlines()[:6]:
+        if line.startswith("Doc: "):
+            return line[len("Doc: "):].strip()
+    return ""
+
+
 def _is_our_corpus_file(path: str) -> bool:
     """Is this file a corpus .md this module wrote, rather than a user's file?
 
@@ -2333,6 +2416,10 @@ def write_text_corpus(docs: Iterable[Document], dest_dir: str,
             "",
             f"Source: {doc.source_path}",
             f"Type: {doc.kind}",
+            # The document's own id, so "which document is this file?" is a
+            # fact on disk. The prune used to answer it from the filename stem,
+            # which two unrelated ``deck.pptx`` uploads share.
+            f"Doc: {doc.id}",
         ]
         if doc.meta.get("archive"):
             lines.append(f"Archive: {doc.meta['archive']}")
@@ -2427,6 +2514,88 @@ def _safe_stem(stem: str) -> str:
     return (stem or "document")[:80]
 
 
+def _corpus_source_names(dest_dir: str) -> set:
+    """Which source documents the corpus still holds, by their own header.
+
+    The corpus filename is NOT the source name: a workbook becomes
+    ``RF_Q1--95290d66.md`` and the catalog records it as ``RF Q1.xlsx``. So a
+    set built from ``*.md`` filenames matches nothing, and every call concluded
+    the workbook was gone and dropped its tables -- measured: uploading a deck
+    into a corpus that held the workbook emptied the catalog.
+
+    The ``Source:`` line the corpus format already carries is the mapping, and
+    it is the same header ``_is_our_corpus_file`` trusts before deleting.
+    """
+    names = set()
+    for path in Path(dest_dir).glob("*.md"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                head = fh.read(400)
+        except OSError:
+            continue
+        for line in head.splitlines()[1:5]:
+            if line.startswith("Source: "):
+                names.add(os.path.basename(line[len("Source: "):].strip()))
+                break
+    return names
+
+
+# ---------------------------------------------------------------------------
+# The tabular copy: one real table per (sheet, band)
+# ---------------------------------------------------------------------------
+def write_table_corpus(docs: Iterable, dest_dir: str) -> dict:
+    """Write ``tables.sqlite3`` beside the markdown, one real table per band.
+
+    Why a second artifact and not a replacement for the .md: the two answer
+    different questions, and the corpus is the one that is already measured.
+    ``local_search`` ranks passages and cites a locator ("sheet Bisection"),
+    which is what a voice answer needs. A question with an arithmetic answer --
+    "which iteration first brings the exit criterion under tol" -- has no
+    passage that contains it, because the comparison is a column of 20 rows.
+    Both artifacts are written from the same parse, so they cannot disagree
+    about what the file contains.
+
+    Rebuilt, not merged. The database is derived from the documents in this
+    call; an upload that replaces a workbook must not leave the old sheet's
+    rows queryable under the new file's name.
+
+    A corpus with no spreadsheets gets no database at all -- and an existing
+    one is removed, so a stale table cannot outlive the sheet it came from.
+    """
+    docs = list(docs)
+    db_path = os.path.join(dest_dir, sheetgrid.TABLES_FILENAME)
+    entries = []
+    for doc in docs:
+        for grid in doc.meta.get("grids") or []:
+            entries.append({"source": doc.name,
+                            "sheet": grid.get("sheet") or "",
+                            "rows": grid.get("rows") or []})
+
+    # The unit of replacement is the source document, not the database.
+    #
+    # A corpus holds several uploads, and each one is a separate ingest call.
+    # Rebuilding the whole file on every call meant that uploading a deck after
+    # a workbook deleted the workbook's tables -- measured, the deck removed
+    # `bisection_b1` from a corpus that still held `RF Q1.xlsx`, and run_sql
+    # then answered "no such table" about a file that was still there.
+    #
+    # So: drop and rewrite only the sources in THIS call, and drop any source
+    # the corpus no longer holds. The corpus directory is the authority on what
+    # is still there, which is why this walks it rather than trusting the
+    # caller's list.
+    live = _corpus_source_names(dest_dir)
+    live.update(entry["source"] for entry in entries)
+
+    if not entries and not os.path.exists(db_path):
+        return {"db": "", "tables": [], "skipped": [], "size_bytes": 0,
+                "documents_with_tables": 0}
+
+    result = sheetgrid.write_sqlite(entries, db_path, rebuild=False,
+                                    live_sources=live)
+    result["documents_with_tables"] = len({e["source"] for e in entries})
+    return result
+
+
 # ---------------------------------------------------------------------------
 # The bulk entry point: a folder, a zip, or one file
 # ---------------------------------------------------------------------------
@@ -2494,6 +2663,11 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
     docs = ingest_paths(candidates, jail_dir=jail_dir, caption=caption,
                         on_document=_on_document, images=images)
     written = write_text_corpus(docs, corpus_dir, on_event=on_event)
+    # After the markdown, from the same documents. A workbook that produced
+    # no blocks is not written to the corpus, and it must not leave tables
+    # behind either -- write_table_corpus removes a database no document
+    # justifies.
+    tables = write_table_corpus(docs, corpus_dir)
 
     return {
         "source": str(src),
@@ -2507,6 +2681,10 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
         "images": sum(len(d.images) for d in docs),
         "refused": [d.summary() for d in docs if d.kind == "skipped" or d.refusals],
         "corpus_dir": corpus_dir,
+        "tables": {"count": len(tables.get("tables") or []),
+                   "db": os.path.basename(tables.get("db") or ""),
+                   "bytes": tables.get("size_bytes", 0),
+                   "skipped": tables.get("skipped") or []},
         "elapsed": round(time.time() - started, 2),
         "written": written,
         "unsupported_skipped": skipped_unsupported,

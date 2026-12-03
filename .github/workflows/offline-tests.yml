@@ -146,6 +146,13 @@ jobs:
           git checkout "$ONIT_COMMIT"
           git apply --check "$GITHUB_WORKSPACE/ci/onit-locators.patch"
           git apply "$GITHUB_WORKSPACE/ci/onit-locators.patch"
+          # The three readers (run_sql, find_symbol, read_document) and the
+          # module behind them. Same reason as the locator patch: this work is
+          # not in a public OnIt commit, and test_tool_parity.py asserts the
+          # toolset. Applied after the locator patch, which is the order they
+          # were generated in -- both touch local/search/mcp_server.py.
+          git apply --check "$GITHUB_WORKSPACE/ci/onit-tables.patch"
+          git apply "$GITHUB_WORKSPACE/ci/onit-tables.patch"
           python -m venv .venv
           ./.venv/bin/python -m pip install --upgrade pip
           ./.venv/bin/python -m pip install -e .
@@ -192,6 +199,7 @@ jobs:
           cd "$HOME/onit"
           git checkout "$ONIT_COMMIT"
           git apply "$GITHUB_WORKSPACE/ci/onit-locators.patch"
+          git apply "$GITHUB_WORKSPACE/ci/onit-tables.patch"
           python -m venv .venv
           ./.venv/bin/python -m pip install --upgrade pip
           ./.venv/bin/python -m pip install -e .

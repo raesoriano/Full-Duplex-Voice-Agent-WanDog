@@ -220,6 +220,67 @@ def grade(idx, case) -> dict:
     return row
 
 
+def grade_tables(corpus: str):
+    """Grade ``run_sql`` against the workbook's arithmetic answers.
+
+    These are the questions no passage can answer: each is a comparison across
+    a column, and the answer exists only once the rows are addressable. They
+    are graded here, against the same corpus the retrieval cases use, because
+    the two artifacts are written from one parse and a disagreement between
+    them is exactly what this catches.
+    """
+    db = os.path.join(corpus, "tables.sqlite3")
+    if not os.path.exists(db):
+        return 0, 0, []
+    import config
+    try:
+        import importlib.util
+        path = os.path.join(config.ONIT_REPO, "src", "mcp", "servers", "tasks",
+                            "local", "search", "tables.py")
+        if not os.path.exists(path):
+            path = os.path.join(config.ONIT_REPO, "onit", "mcp", "servers",
+                                "tasks", "local", "search", "tables.py")
+        spec = importlib.util.spec_from_file_location("onit_tables", path)
+        tables = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tables)
+    except Exception as exc:  # noqa: BLE001
+        return 0, 0, [("import tables.py", False, str(exc))]
+
+    cases = [
+        ("bisection: first iteration under tol is 10",
+         "SELECT iteration FROM bisection_b1 WHERE exit_crit_lt_tol='yes' "
+         "ORDER BY iteration LIMIT 1", "iteration", 10),
+        ("bisection: the converged root is 1.90714",
+         "SELECT c FROM bisection_b1 ORDER BY iteration DESC LIMIT 1",
+         "c", 1.907135),
+        ("regula-falsi band 1 converges in 10 iterations",
+         "SELECT MAX(iteration) AS n FROM regula_falsi_b1", "n", 10),
+        ("fixed-point band 2 diverges by iteration 92",
+         "SELECT MAX(iteration) AS n FROM fixed_point_iteration_b2", "n", 92),
+        # Five sheets, three bands each, one ``tol`` line per band -- the
+        # line's ROW differs by sheet (Bisection and Regula-Falsi put it on
+        # row 4, the rest on row 3), so the check is on the text, not the row.
+        ("every one of the 15 tables carries tol 0.001",
+         "SELECT COUNT(*) AS n FROM _setup WHERE text LIKE 'tol 0.001%'",
+         "n", 15),
+    ]
+    rows = []
+    ok = 0
+    for label, sql, column, want in cases:
+        try:
+            got = tables.query(db, sql, limit=1)["rows"][0][column]
+        except Exception as exc:  # noqa: BLE001
+            rows.append((label, False, f"{type(exc).__name__}: {exc}"))
+            continue
+        if isinstance(want, float):
+            good = abs(float(got) - want) < 1e-4
+        else:
+            good = int(got) == want
+        rows.append((label, good, got))
+        ok += 1 if good else 0
+    return ok, len(cases), rows
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rebuild", action="store_true",
@@ -289,6 +350,17 @@ def main(argv=None) -> int:
           f"retrieval: {ret_ok}/{len(graded)}   "
           f"answer text: {ans_ok}/{len(graded)}   "
           f"verification: {ver_ok}/{len(graded)}")
+
+    # The tables are a second artifact over the same workbook, so they are
+    # graded here rather than in a suite of their own: a regression in band
+    # splitting shows up as a wrong number here, which is the whole point.
+    table_ok, table_total, table_rows = grade_tables(corpus)
+    if table_total:
+        print(f"tables: {table_ok}/{table_total}   "
+              f"(run_sql over tables.sqlite3)")
+        for label, ok, detail in table_rows:
+            if not ok:
+                print(f"  FAIL  {label}  [{detail}]")
     if skipped:
         print("skipped: " + ", ".join(r["id"] for r in skipped)
               + " -- " + skipped[0]["skipped"])
@@ -299,7 +371,8 @@ def main(argv=None) -> int:
             encoding="utf-8")
         print(f"report: {args.json}")
 
-    return 0 if (ret_ok == ans_ok == ver_ok == len(rows)) else 1
+    ok = (ret_ok == ans_ok == ver_ok == len(rows)) and table_ok == table_total
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
