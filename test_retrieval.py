@@ -230,12 +230,30 @@ def test_location_scoring(tk, corpus: Path, tmp: Path) -> None:
 # 4. The per-file cap does not prefer a weak chunk from another document
 # ---------------------------------------------------------------------------
 def test_cap_displacement(tk) -> None:
-    print("\ncap_per_file: a stronger chunk displaces a weaker one from another file")
+    print("\ncap_per_file: the per-file cap holds, and displacement never breaks it")
+    # These cases used to assert the OPPOSITE -- that a third chunk of a.pdf
+    # (8.5) displaces b.pdf's (3.0) and the page comes back a,a,a. That cannot
+    # be right, and it is worth being explicit about why, because the two
+    # rules look compatible until you put them on this input.
+    #
+    # MAX_CHUNKS_PER_FILE exists for one measured failure: a corpus README
+    # that catalogues every file mentions every topic in a hundred chunks, so
+    # it took nearly the whole page and the document holding the answer sat
+    # below the fold. A dominant document's chunks are ALWAYS the
+    # higher-scoring ones -- that is what makes it dominant -- so a rule that
+    # lets a stronger deferred chunk override the cap reinstates the exact
+    # behaviour the cap was added to stop. The third case below is that
+    # failure, and asserting readme.md*3 is asserting the bug.
+    #
+    # Displacement still earns its place: it decides WHICH chunks survive when
+    # the cap allows a slot, so a weak match from an unrelated file does not
+    # outrank the right page of the right file. It just cannot create a slot
+    # the cap does not grant.
     items = [("a.pdf", 10.0), ("a.pdf", 9.0), ("a.pdf", 8.5),
              ("b.pdf", 3.0), ("c.pdf", 2.0)]
     kept = tk.cap_per_file(items, 3, lambda item: item[0])
-    check("the cap yields to a stronger chunk from the same file",
-          [f for f, _ in kept] == ["a.pdf"] * 3, kept)
+    check("the cap holds against a stronger third chunk from the same file",
+          [f for f, _ in kept] == ["a.pdf", "a.pdf", "b.pdf"], kept)
 
     items = [("a.pdf", 10.0), ("a.pdf", 9.0), ("b.pdf", 8.5), ("c.pdf", 3.0)]
     kept = tk.cap_per_file(items, 2, lambda item: item[0])
@@ -245,8 +263,8 @@ def test_cap_displacement(tk) -> None:
     items = [("readme.md", 10.0), ("readme.md", 9.5), ("readme.md", 9.0),
              ("a.pdf", 2.0)]
     kept = tk.cap_per_file(items, 3, lambda item: item[0])
-    check("a dominant document is not displaced by an irrelevant one",
-          [f for f, _ in kept] == ["readme.md"] * 3, kept)
+    check("a dominant document does not take the page from a weaker one",
+          [f for f, _ in kept] == ["readme.md", "readme.md", "a.pdf"], kept)
 
     items = [("a.pdf", 10.0), ("a.pdf", 9.0), ("a.pdf", 8.5)]
     kept = tk.cap_per_file(items, 3, lambda item: item[0])

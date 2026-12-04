@@ -139,13 +139,21 @@ def test_cap_per_file_returns_a_page() -> None:
 
     check("no exception", not err, err)
     check("a full page of 3", len(page) == 3, f"{len(page)}")
-    # Displacement is DELIBERATE and it overrides the per-file cap: a third
-    # chunk of a.md scoring 0.7 outranks b.md's 0.2, so it takes that slot.
-    # What must not happen is the page collapsing to one item, or an error.
-    check("the displaced page keeps its size", len(page) == 3,
+    # The cap holds here. This used to assert the opposite -- that a.md's
+    # third chunk (0.7) takes b.md's slot (0.2), giving a,a,a -- and that is
+    # the behaviour MAX_CHUNKS_PER_FILE exists to prevent. A dominant
+    # document's chunks are the high-scoring ones by definition, so a rule
+    # that lets a stronger deferred chunk override the cap restores the
+    # failure: the catalogue README took the page and the file holding the
+    # answer sat below the fold.
+    #
+    # What this case is really testing is that re-capping does not collapse
+    # the page to one item or raise -- the KeyError: 1 that made "speed of
+    # light" return {"error": "1"}. Size and a page, not a count per file.
+    check("the page keeps its size", len(page) == 3,
           str([r["file"] for r in page]))
-    check("displacement replaced the weaker file's chunk",
-          [r["file"] for r in page] == ["a.md", "a.md", "a.md"],
+    check("the per-file cap holds",
+          sum(1 for r in page if r["file"] == "a.md") == tk.MAX_CHUNKS_PER_FILE,
           str([r["file"] for r in page]))
 
     # The cap itself must still hold when no deferred chunk beats a kept one.
