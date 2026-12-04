@@ -1,5 +1,5 @@
 diff --git a/src/mcp/servers/tasks/local/search/mcp_server.py b/src/mcp/servers/tasks/local/search/mcp_server.py
-index 739c062..bbfbbdd 100644
+index 739c062..63a5589 100644
 --- a/src/mcp/servers/tasks/local/search/mcp_server.py
 +++ b/src/mcp/servers/tasks/local/search/mcp_server.py
 @@ -21,9 +21,13 @@ ingestion + retrieval pipeline modeled on Mistral's Search Toolkit
@@ -17,10 +17,21 @@ index 739c062..bbfbbdd 100644
  
  The read-only DOCUMENTS_PATH corpus is indexed once into a shared server-level
  index reused by all sessions; files a session indexes from its own jail go
-@@ -67,6 +71,18 @@ except ImportError:
+@@ -67,6 +71,29 @@ except ImportError:
                           DEFAULT_CHUNK_OVERLAP, MAX_DOCUMENT_SUMMARIES,
                           RRF_K, cap_per_file, file_content_hash)
  
++# The module itself, not just names from it. `_result_budget` and the page
++# sizing below call ``toolkit.top_k_for_budget`` / ``toolkit.RESULT_BUDGET_CHARS``
++# and the names-only import above does NOT bind the module -- measured: every
++# local_search through the server returned
++#     {"error": "name 'toolkit' is not defined", "status": "error"}
++# which reads like a corpus problem and is an import problem.
++try:
++    from . import toolkit
++except ImportError:  # pragma: no cover
++    import toolkit
++
 +# The three readers that are not ranked retrieval: SQL over a spreadsheet,
 +# a symbol lookup over source, and a ranged read of one document. Imported by
 +# name so a deployment that ships an older toolkit still starts -- the tools
@@ -36,7 +47,7 @@ index 739c062..bbfbbdd 100644
  import logging
  logging.basicConfig(level=logging.ERROR, format='%(asctime)s - %(levelname)s - %(message)s')
  logger = logging.getLogger(__name__)
-@@ -541,6 +557,43 @@ def _combined_status(base: str) -> dict:
+@@ -541,6 +568,43 @@ def _combined_status(base: str) -> dict:
      }
  
  
@@ -80,7 +91,7 @@ index 739c062..bbfbbdd 100644
  def _local_search_impl(
      query: Optional[str] = None,
      top_k: int = 5,
-@@ -602,7 +655,14 @@ def _local_search_impl(
+@@ -602,7 +666,14 @@ def _local_search_impl(
          # file into one entry. A long file whose chunks each match the query
          # weakly would then out-score a short, squarely relevant one by
          # summing contributions that belong to different passages.
@@ -96,7 +107,7 @@ index 739c062..bbfbbdd 100644
          fused: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
          for index in indexes:
              for rank, result in enumerate(
-@@ -640,6 +700,12 @@ def _local_search_impl(
+@@ -640,6 +711,12 @@ def _local_search_impl(
              "total_results": len(merged),
              "total_documents": sum(len(i.documents) for i in indexes),
              "total_chunks": sum(len(i.chunks) for i in indexes),
@@ -109,7 +120,7 @@ index 739c062..bbfbbdd 100644
              "status": "success"
          })
  
-@@ -647,6 +713,309 @@ def _local_search_impl(
+@@ -647,6 +724,325 @@ def _local_search_impl(
          return json.dumps({"error": str(e), "query": query, "status": "error"})
  
  
@@ -377,6 +388,22 @@ index 739c062..bbfbbdd 100644
 +    if tables_mod is None:
 +        return json.dumps({"error": "the tables module is not installed",
 +                           "status": "error"})
++    # An empty `file` is not a missing argument -- `""` passes a None check --
++    # and _resolve_document then reported "no document named ''", which names
++    # the symptom and not the fix. Measured 2026-12-04: the model called
++    # read_document with section="slide 20" and no file, read that error as
++    # "the document does not exist", and answered "I couldn't find any
++    # documents containing a slide 20" -- a refusal, but about the wrong
++    # thing, and the real document was one call away. Naming the corpus and
++    # what to pass turns a dead end into a next step.
++    if not str(file or "").strip():
++        corpus_hint = _corpus_dir_for(path, data_path)
++        return json.dumps({
++            "error": ("`file` is required: pass the `file` value from a "
++                      "local_search result (or a filename in the corpus)."),
++            "corpus": corpus_hint,
++            "status": "error",
++        })
 +    try:
 +        corpus = _corpus_dir_for(path, data_path)
 +        target = _resolve_document(file, corpus)
@@ -419,7 +446,7 @@ index 739c062..bbfbbdd 100644
  # Tool descriptions live here as constants because tools/mcp_server.py re-registers
  # the same two tools on the consolidated server the web UI talks to. Duplicated
  # prose drifts: the retrieval guidance below was added here and the copy over
-@@ -700,6 +1069,63 @@ mode="context" to pull the relevant passages out of a specific file; reserve
+@@ -700,6 +1096,63 @@ mode="context" to pull the relevant passages out of a specific file; reserve
  
  # Register as MCP tools only when local search is not disabled
  if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
@@ -483,7 +510,7 @@ index 739c062..bbfbbdd 100644
      @mcp.tool(
          title="Index Local Documents",
          description=INDEX_DOCUMENTS_DESCRIPTION,
-@@ -783,7 +1209,8 @@ def run(
+@@ -783,7 +1236,8 @@ def run(
      logger.info(f"Starting Local Search MCP Server at {host}:{port}{path}")
      logger.info(f"Data path: {DATA_PATH}")
      logger.info(f"Documents path: {DOCUMENTS_PATH}")
@@ -493,12 +520,215 @@ index 739c062..bbfbbdd 100644
  
      quiet = 'verbose' not in options
      if quiet:
+diff --git a/src/mcp/servers/tasks/local/search/toolkit.py b/src/mcp/servers/tasks/local/search/toolkit.py
+index 28b651d..cd18ab5 100644
+--- a/src/mcp/servers/tasks/local/search/toolkit.py
++++ b/src/mcp/servers/tasks/local/search/toolkit.py
+@@ -208,10 +208,22 @@ def _promote_named_locator(ranking, chunks, wanted: str):
+ 
+ 
+ def _score_of(item) -> float:
+-    """The ranking score carried alongside a chunk index."""
++    """The ranking score of one ranked item.
++
++    Two shapes reach this function. The index's own ranking yields a
++    ``(chunk_index, score)`` PAIR; the fused page in ``mcp_server`` yields a
++    result DICT (``{"score": ..., "file": ...}``). Only the pair was handled,
++    so asking a dict for position 1 raised ``KeyError: 1`` -- a key a dict
++    cannot have, which is the tell that the shape was wrong and not the data.
++    """
++    if isinstance(item, dict):
++        try:
++            return float(item.get("score", 0.0))
++        except (TypeError, ValueError):
++            return 0.0
+     try:
+         return float(item[1])
+-    except (TypeError, IndexError, ValueError):
++    except (TypeError, IndexError, ValueError, KeyError):
+         return 0.0
+ 
+ 
+@@ -225,27 +237,46 @@ def _displace_weaker(kept, overflow, file_of):
+ 
+     A chunk is only ever replaced by a better-scoring one from a different
+     file, so the loop terminates and the page stays ordered.
++
++    Written with ITEMS rather than positions on purpose. The previous version
++    compared ``_score_of(kept)`` -- the score of the page's SECOND item -- and
++    then did ``kept = candidate``, replacing the whole page with one item.
++    Both were wrong, and on the fused page (whose items are dicts) the first
++    raised ``KeyError: 1`` inside ``cap_per_file``, which
++    ``_local_search_impl`` caught and returned as a result:
++
++        {"error": "1", "query": "speed of light", "status": "error"}
++
++    Measured 2026-12-04 against a live corpus: "speed", "speed of light",
++    "speed light" and "of" all returned that error, while "light" and
++    "tuition" returned a page. The trigger is ordinary -- one document
++    supplying a third chunk that outranks a weak chunk from another file.
++
++    It matters beyond tidiness: an ABSENT fact is exactly the query whose page
++    gets re-capped this way, so the tool answered a question about nothing
++    with an error string -- the one state in which a model is most tempted to
++    answer from its own knowledge instead of refusing.
+     """
+     kept = list(kept)
+     for candidate in overflow:
+         cand_path = file_of(candidate)
+         cand_score = _score_of(candidate)
+         weakest = None
+-        for i, item in enumerate(kept):
++        for item in kept:
+             if file_of(item) == cand_path:
+                 continue
+-            if weakest is None or _score_of(item) < _score_of(kept[weakest]):
+-                weakest = i
++            if weakest is None or _score_of(item) < _score_of(weakest):
++                weakest = item
+         if weakest is None:
+             continue
+-        if cand_score <= _score_of(kept[weakest]):
++        if cand_score <= _score_of(weakest):
+             break
+-        kept[weakest] = candidate
++        kept.remove(weakest)
++        kept.append(candidate)
+         kept.sort(key=_score_of, reverse=True)
+     return kept
+ 
+ 
+-
+ def file_content_hash(file_path: str, block_size: int = 1 << 20) -> str:
+     """Hash of the file's bytes — an identity that does not depend on where
+     the file lives. Two copies of the same document (the shared corpus file
+diff --git a/src/mcp/servers/tasks/tools/mcp_server.py b/src/mcp/servers/tasks/tools/mcp_server.py
+index 191d968..b65eb89 100644
+--- a/src/mcp/servers/tasks/tools/mcp_server.py
++++ b/src/mcp/servers/tasks/tools/mcp_server.py
+@@ -18,8 +18,8 @@ Tools MCP Server - Consolidated Web Search + Bash/Document Operations + GitHub
+ Combines web search, content fetching, weather, bash commands, file I/O,
+ document search, and GitHub repository management into a single MCP server.
+ 
+-14 Core Tools:
+- 1. search          - Web/news search via Ollama web search API (DuckDuckGo fallback)
++17 Core Tools:
++ 1. search          - Web/news search via Tavily (DuckDuckGo fallback)
+  2. fetch_content   - Extract text, images, videos from URLs
+  3. get_weather     - Weather with auto location detection
+  4. bash            - Execute shell commands, up to 300s (longer work goes to serve)
+@@ -34,6 +34,13 @@ document search, and GitHub repository management into a single MCP server.
+ 12. github_repo     - Create, get, list, fork, or delete GitHub repositories
+ 13. index_documents - Ingest in-house documents (pdf/md/txt/csv/docx/xlsx) into the local search index
+ 14. local_search    - BM25/dense/hybrid retrieval over indexed in-house documents
++15. run_sql         - Read-only SQL over the corpus's spreadsheets, one table
++                      per (sheet, column band), written at ingest time
++16. find_symbol     - Ranked lookup of a Python definition by name
++17. read_document   - One document, whole, by section, or by offset range
++18. document_coverage - Which DOCUMENTS mention something, across files
++                      (a set, not a ranking -- the question local_search
++                      cannot answer at any top_k)
+ '''
+ 
+ import json
+@@ -464,8 +471,16 @@ def search_document(
+ from src.mcp.servers.tasks.local.search.mcp_server import (
+     INDEX_DOCUMENTS_DESCRIPTION,
+     LOCAL_SEARCH_DESCRIPTION,
++    RUN_SQL_DESCRIPTION,
++    FIND_SYMBOL_DESCRIPTION,
++    READ_DOCUMENT_DESCRIPTION,
++    DOCUMENT_COVERAGE_DESCRIPTION,
+     index_documents as _index_documents,
+     local_search as _local_search,
++    run_sql as _run_sql,
++    find_symbol as _find_symbol,
++    read_document as _read_document,
++    document_coverage as _document_coverage,
+ )
+ 
+ if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
+@@ -488,6 +503,74 @@ if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
+             status_only=status_only, data_path=data_path,
+         )
+ 
++    @mcp.tool(
++        title="Run SQL on Corpus Tables",
++        description=RUN_SQL_DESCRIPTION,
++    )
++    def run_sql(
++        query: str = "",
++        path: str = "",
++        limit: int = 200,
++        data_path: str = "",
++    ) -> str:
++        # The implementation lives beside local_search because the two must
++        # resolve the corpus the same way; this registration is a replica of
++        # its signature, not a second implementation.
++        if err := _validate_required(query=query):
++            return err
++        return _run_sql(query=query, path=path, limit=limit,
++                        data_path=data_path)
++
++    @mcp.tool(
++        title="Find Symbol",
++        description=FIND_SYMBOL_DESCRIPTION,
++    )
++    def find_symbol(
++        query: str = "",
++        path: str = "",
++        limit: int = 20,
++        kind: str = "",
++        data_path: str = "",
++    ) -> str:
++        if err := _validate_required(query=query):
++            return err
++        return _find_symbol(query=query, path=path, limit=limit, kind=kind,
++                            data_path=data_path)
++
++    @mcp.tool(
++        title="Read Document",
++        description=READ_DOCUMENT_DESCRIPTION,
++    )
++    def read_document(
++        file: str = "",
++        section: str = "",
++        start: int = 0,
++        end: int = 0,
++        max_chars: int = 0,
++        path: str = "",
++        data_path: str = "",
++    ) -> str:
++        if err := _validate_required(file=file):
++            return err
++        return _read_document(file=file, section=section, start=start,
++                              end=end, max_chars=max_chars, path=path,
++                              data_path=data_path)
++
++    @mcp.tool(
++        title="Document Coverage",
++        description=DOCUMENT_COVERAGE_DESCRIPTION,
++    )
++    def document_coverage(
++        query: str = "",
++        depth: int = 0,
++        path: str = "",
++        data_path: str = "",
++    ) -> str:
++        if err := _validate_required(query=query):
++            return err
++        return _document_coverage(query=query, depth=depth, path=path,
++                                  data_path=data_path)
++
+     @mcp.tool(
+         title="Search Local Documents",
+         description=LOCAL_SEARCH_DESCRIPTION,
 diff --git a/src/mcp/servers/tasks/local/search/tables.py b/src/mcp/servers/tasks/local/search/tables.py
 new file mode 100644
-index 0000000..e7bdb49
+index 0000000..f52bc9f
 --- /dev/null
 +++ b/src/mcp/servers/tasks/local/search/tables.py
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,543 @@
 +'''
 +# Copyright 2025 Rowel Atienza. All rights reserved.
 +#
@@ -870,9 +1100,20 @@ index 0000000..e7bdb49
 +    sections = sections_of(text)
 +    chosen = find_section(text, section) if section else None
 +    if section and chosen is None:
++        # Say HOW MANY there are and which slice is shown. The list is capped
++        # at 20 so the message fits a tool result, but an uncapped-looking
++        # list is a false statement about the document: asked for "slide 45"
++        # of a 53-section deck, the message ended at "slide 13 notes" and the
++        # model reported "the deck only goes up to slide 13". It refused
++        # correctly and still stated a falsehood, because the tool told it so.
++        shown = [s["title"] for s in sections[:20]]
++        total = len(sections)
++        more = ("; ... {} more ({} sections in all)".format(total - len(shown),
++                                                           total)
++                if total > len(shown) else "")
 +        raise ValueError(
-+            "no section {!r} in this document; sections are: {}".format(
-+                section, "; ".join(s["title"] for s in sections[:20]) or "none"))
++            "no section {!r} in this document; sections are: {}{}".format(
++                section, "; ".join(shown) or "none", more))
 +
 +    if chosen is not None:
 +        lo, hi = chosen["start"], chosen["end"]
@@ -1031,124 +1272,3 @@ index 0000000..e7bdb49
 +                "total_related": len(rows)}
 +    finally:
 +        conn.close()
-diff --git a/src/mcp/servers/tasks/tools/mcp_server.py b/src/mcp/servers/tasks/tools/mcp_server.py
-index 191d968..b65eb89 100644
---- a/src/mcp/servers/tasks/tools/mcp_server.py
-+++ b/src/mcp/servers/tasks/tools/mcp_server.py
-@@ -18,8 +18,8 @@ Tools MCP Server - Consolidated Web Search + Bash/Document Operations + GitHub
- Combines web search, content fetching, weather, bash commands, file I/O,
- document search, and GitHub repository management into a single MCP server.
- 
--14 Core Tools:
-- 1. search          - Web/news search via Ollama web search API (DuckDuckGo fallback)
-+17 Core Tools:
-+ 1. search          - Web/news search via Tavily (DuckDuckGo fallback)
-  2. fetch_content   - Extract text, images, videos from URLs
-  3. get_weather     - Weather with auto location detection
-  4. bash            - Execute shell commands, up to 300s (longer work goes to serve)
-@@ -34,6 +34,13 @@ document search, and GitHub repository management into a single MCP server.
- 12. github_repo     - Create, get, list, fork, or delete GitHub repositories
- 13. index_documents - Ingest in-house documents (pdf/md/txt/csv/docx/xlsx) into the local search index
- 14. local_search    - BM25/dense/hybrid retrieval over indexed in-house documents
-+15. run_sql         - Read-only SQL over the corpus's spreadsheets, one table
-+                      per (sheet, column band), written at ingest time
-+16. find_symbol     - Ranked lookup of a Python definition by name
-+17. read_document   - One document, whole, by section, or by offset range
-+18. document_coverage - Which DOCUMENTS mention something, across files
-+                      (a set, not a ranking -- the question local_search
-+                      cannot answer at any top_k)
- '''
- 
- import json
-@@ -464,8 +471,16 @@ def search_document(
- from src.mcp.servers.tasks.local.search.mcp_server import (
-     INDEX_DOCUMENTS_DESCRIPTION,
-     LOCAL_SEARCH_DESCRIPTION,
-+    RUN_SQL_DESCRIPTION,
-+    FIND_SYMBOL_DESCRIPTION,
-+    READ_DOCUMENT_DESCRIPTION,
-+    DOCUMENT_COVERAGE_DESCRIPTION,
-     index_documents as _index_documents,
-     local_search as _local_search,
-+    run_sql as _run_sql,
-+    find_symbol as _find_symbol,
-+    read_document as _read_document,
-+    document_coverage as _document_coverage,
- )
- 
- if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
-@@ -488,6 +503,74 @@ if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
-             status_only=status_only, data_path=data_path,
-         )
- 
-+    @mcp.tool(
-+        title="Run SQL on Corpus Tables",
-+        description=RUN_SQL_DESCRIPTION,
-+    )
-+    def run_sql(
-+        query: str = "",
-+        path: str = "",
-+        limit: int = 200,
-+        data_path: str = "",
-+    ) -> str:
-+        # The implementation lives beside local_search because the two must
-+        # resolve the corpus the same way; this registration is a replica of
-+        # its signature, not a second implementation.
-+        if err := _validate_required(query=query):
-+            return err
-+        return _run_sql(query=query, path=path, limit=limit,
-+                        data_path=data_path)
-+
-+    @mcp.tool(
-+        title="Find Symbol",
-+        description=FIND_SYMBOL_DESCRIPTION,
-+    )
-+    def find_symbol(
-+        query: str = "",
-+        path: str = "",
-+        limit: int = 20,
-+        kind: str = "",
-+        data_path: str = "",
-+    ) -> str:
-+        if err := _validate_required(query=query):
-+            return err
-+        return _find_symbol(query=query, path=path, limit=limit, kind=kind,
-+                            data_path=data_path)
-+
-+    @mcp.tool(
-+        title="Read Document",
-+        description=READ_DOCUMENT_DESCRIPTION,
-+    )
-+    def read_document(
-+        file: str = "",
-+        section: str = "",
-+        start: int = 0,
-+        end: int = 0,
-+        max_chars: int = 0,
-+        path: str = "",
-+        data_path: str = "",
-+    ) -> str:
-+        if err := _validate_required(file=file):
-+            return err
-+        return _read_document(file=file, section=section, start=start,
-+                              end=end, max_chars=max_chars, path=path,
-+                              data_path=data_path)
-+
-+    @mcp.tool(
-+        title="Document Coverage",
-+        description=DOCUMENT_COVERAGE_DESCRIPTION,
-+    )
-+    def document_coverage(
-+        query: str = "",
-+        depth: int = 0,
-+        path: str = "",
-+        data_path: str = "",
-+    ) -> str:
-+        if err := _validate_required(query=query):
-+            return err
-+        return _document_coverage(query=query, depth=depth, path=path,
-+                                  data_path=data_path)
-+
-     @mcp.tool(
-         title="Search Local Documents",
-         description=LOCAL_SEARCH_DESCRIPTION,

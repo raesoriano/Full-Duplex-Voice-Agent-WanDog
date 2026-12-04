@@ -21,7 +21,7 @@ set -u
 cd "$(dirname "$0")"
 PY=./.venv/bin/python
 
-FILES="${*:-test_step0.py test_ingest.py test_retrieval.py test_remote.py test_verify.py test_mode_filter.py test_eventbus.py test_clock.py test_turn_context.py test_guard.py test_results_cap.py test_tool_result.py test_tool_parity.py test_tool_secrets.py test_upload_fix.py test_image_pdf_pptx.py test_captions.py test_vision_outline_approval.py test_pptx_notes_cap.py test_tools_visible.py test_locator_anchor.py test_phase0_dedupe.py test_phase123.py test_phase4_graph.py test_phase4_images.py}"
+FILES="${*:-test_step0.py test_ingest.py test_retrieval.py test_remote.py test_verify.py test_mode_filter.py test_eventbus.py test_clock.py test_turn_context.py test_guard.py test_results_cap.py test_tool_result.py test_tool_parity.py test_tool_secrets.py test_upload_fix.py test_image_pdf_pptx.py test_captions.py test_vision_outline_approval.py test_pptx_notes_cap.py test_tools_visible.py test_locator_anchor.py test_phase0_dedupe.py test_phase123.py test_phase4_graph.py test_phase4_images.py test_refusal_not_invention.py}"
 
 has_entry_point() {
   grep -q '__main__' "$1" 2>/dev/null

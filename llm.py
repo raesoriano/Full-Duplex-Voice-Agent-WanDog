@@ -331,7 +331,16 @@ def complete(
                 _breaker.record_failure(last_err)
             logger.warning("model %s %s", role, last_err)
             continue
-        if not content and not reasoning and not (data.get("choices") or [{}])[0].get("tool_calls"):
+        # `tool_calls` lives on choice["message"], not on the choice itself.
+        # Reading it at the wrong level made a pure tool-call reply (content
+        # "", no reasoning) look like an EMPTY STREAM -- so the primary model
+        # tripped the breaker and fell back on every turn that wanted a tool.
+        # Measured 2026-12-04: gemma4 finished with finish_reason
+        # "tool_calls", content "", and llm.complete logged "returned nothing
+        # (gemma4:31b-cloud: empty stream); trying fallback".
+        _msg = (data.get("choices") or [{}])[0].get("message") or {}
+        _calls = _msg.get("tool_calls") or []
+        if not content and not reasoning and not _calls:
             last_err = f"{model}: empty stream"
             if i == 0:
                 _breaker.record_failure(last_err)
@@ -354,7 +363,8 @@ def complete(
             "completion_tokens": usage.get("completion_tokens"),
             "finish_reason": choice.get("finish_reason"),
             "fell_back": i > 0,
-            "tool_calls": choice.get("tool_calls") or [],
+            # Same level as the check above: the message, not the choice.
+            "tool_calls": (choice.get("message") or {}).get("tool_calls") or [],
         }
 
     raise ModelUnavailable(last_err or "no model answered")
