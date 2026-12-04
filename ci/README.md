@@ -86,6 +86,31 @@ whether it wins. Measured margin for the named sheet against the top-3 cut:
 8.0 passes the corpus CI builds and fails the larger one a developer has
 locally, so 10.0 is the first value with headroom on both.
 
+## `onit-empty-corpus.patch` -- an empty corpus is an empty page
+
+Applied **third**, after `onit-tables.patch`, to the same `11a70a2` checkout.
+One hunk in `local/search/mcp_server.py`.
+
+With no documents indexed, `local_search` returned
+
+    {"error": "Search index is empty. Run index_documents first, ...",
+     "status": "error"}
+
+The **shape** is the defect, not the message. A model handed an error has
+nothing to refuse *from*, so it answers from its own weights, and that answer
+is indistinguishable from one found in a file. Measured on a cleared session --
+the state the Clear button leaves -- "what is the speed of light on Mars"
+answered `299,792,458 m/s` after one tool call that errored.
+
+The patch returns the shape a corpus with no matching chunk already returns
+(`results: []`, `status: success`) plus `indexed_documents: 0` and a `note`, so
+"you gave me nothing" is distinguishable from "your files do not say". The
+prompt half lives in this repo (`modes.py`, `_PROMPT_DOCS`): the page alone was
+not enough -- with the server fixed and the prompt not, the same question still
+answered from memory.
+
+`test_refusal_not_invention.py` asserts both halves offline.
+
 ## When this file can be deleted
 
 Once the locator work is committed to OnIt upstream:

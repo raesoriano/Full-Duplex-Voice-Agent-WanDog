@@ -153,6 +153,10 @@ jobs:
           # were generated in -- both touch local/search/mcp_server.py.
           git apply --check "$GITHUB_WORKSPACE/ci/onit-tables.patch"
           git apply "$GITHUB_WORKSPACE/ci/onit-tables.patch"
+          # An empty corpus is an empty page, not an error. Third, for the
+          # same reason: it touches the same file the previous two do.
+          git apply --check "$GITHUB_WORKSPACE/ci/onit-empty-corpus.patch"
+          git apply "$GITHUB_WORKSPACE/ci/onit-empty-corpus.patch"
           python -m venv .venv
           ./.venv/bin/python -m pip install --upgrade pip
           ./.venv/bin/python -m pip install -e .
@@ -200,6 +204,7 @@ jobs:
           git checkout "$ONIT_COMMIT"
           git apply "$GITHUB_WORKSPACE/ci/onit-locators.patch"
           git apply "$GITHUB_WORKSPACE/ci/onit-tables.patch"
+          git apply "$GITHUB_WORKSPACE/ci/onit-empty-corpus.patch"
           python -m venv .venv
           ./.venv/bin/python -m pip install --upgrade pip
           ./.venv/bin/python -m pip install -e .
