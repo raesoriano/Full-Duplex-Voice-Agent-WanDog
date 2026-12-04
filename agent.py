@@ -947,7 +947,8 @@ class ClockedLLMService(OpenAILLMService):
 
 
 def wire_transcript_events(user_agg, assistant_agg, bus, *,
-                           passages=None, mode_state=None) -> None:
+                           passages=None, mode_state=None,
+                           bridge=None) -> None:
     """Record the user's words and the bot's reply on the event bus.
 
     These two texts exist only inside the aggregators (see ``WanDogLogger``),
@@ -970,6 +971,10 @@ def wire_transcript_events(user_agg, assistant_agg, bus, *,
                 # A new turn: the previous turn's evidence is no longer this
                 # turn's evidence.
                 passages.reset()
+            # Same rule for the typed-tool value: a chair count from the last
+            # turn must never be the number this answer is checked against.
+            if bridge is not None and hasattr(bridge, "reset_relation"):
+                bridge.reset_relation()
             if text:
                 logger.info(" {}", text)
                 await bus.emit("user_text", text=text)
@@ -994,9 +999,19 @@ def wire_transcript_events(user_agg, assistant_agg, bus, *,
                 import verify
                 mode = mode_state.mode if mode_state is not None else config.MODE
                 task_text = _last_user_text(aggregator) or "the user's question"
+                # Phase E: a typed tool that ran this turn already knows the
+                # right number, so the count is checked deterministically
+                # before (and instead of) the model-based verdict. That check
+                # is the only one that can catch a wrong count, because the
+                # verdict compares against passages and a passage cannot be
+                # counted by the verifier.
+                expected = None
+                if bridge is not None:
+                    expected = getattr(bridge, "_last_relation", None)
                 result = verify.verify_answer(
                     task=task_text, answer=text,
-                    passages=passages.passages, mode=mode)
+                    passages=passages.passages, mode=mode,
+                    expected_count=expected)
                 await bus.emit("verify", **{
                     k: result[k] for k in
                     ("checked", "elapsed", "reason", "note", "locators")
@@ -1422,7 +1437,7 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
     # bridge fills it, the user-turn hook resets it, the bot-turn hook uses it.
     wire_transcript_events(user_agg, assistant_agg, bus,
                            passages=getattr(bridge, "passages", None),
-                           mode_state=mode_state)
+                           mode_state=mode_state, bridge=bridge)
 
     # --- Pipeline ------------------------------------------------------------
     # mic -> resample -> MIC GATE -> ASR -> user agg (VAD + barge-in) -> LLM ->

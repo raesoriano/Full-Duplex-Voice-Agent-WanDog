@@ -1532,6 +1532,14 @@ class ToolBridgeProcessor(FrameProcessor):
         # the agent's turn-start hook; never shared across turns, or a figure
         # from the previous answer would "verify" the next one.
         self.passages = None
+        # Phase E: the last typed tool's `value`, for the deterministic count
+        # check. Reset with the passages, because a figure from the previous
+        # turn must never be the thing the next answer is checked against.
+        self._last_relation = None
+
+    def reset_relation(self) -> None:
+        """Forget the previous turn's typed-tool value. Called at turn start."""
+        self._last_relation = None
 
     async def _say(self, text: str) -> None:
         """Queue a fixed utterance to be spoken, without going through the LLM.
@@ -1588,6 +1596,71 @@ class ToolBridgeProcessor(FrameProcessor):
         )
         self.tools.append(self._make_local_tool("caption_image", description,
                                                schema))
+        self._add_relation_tools()
+
+    def _add_relation_tools(self) -> None:
+        """The four typed answer tools (Phase C of the ME4-zip rebuild).
+
+        Why these are not `run_sql` with a hint
+        ---------------------------------------
+        `run_sql` is right for a spreadsheet, where the question is about a
+        table that exists. It is wrong for "how many chairs", where there is no
+        table of chairs -- there is a table of POSITIONS and a question about a
+        LEVEL -- and it is wrong for "what does AI 301 require", where the answer
+        is an edge, not a row. A model writing those queries by hand gets the
+        predicate wrong in ways that succeed: `WHERE title LIKE '%Chair%'`
+        silently misses a title the document wrapped across three lines.
+
+        So the correct predicate is written once, here, and the model asks a
+        question instead of composing SQL.
+
+        Every tool returns the plan doc's three statuses plus `evidence`, so a
+        count is citable and a refusal is distinguishable from a zero.
+        """
+        if any(getattr(t, "__name__", "") == "org_count" for t in self.tools):
+            return
+        tools = (
+            ("org_count",
+             "How many positions the organization chart draws, optionally at "
+             "one level. Answers \"how many department chairs\" (level='chair'), "
+             "\"how many deans\" (level='dean'), or \"how many people are in the "
+             "org chart\" (no level). Always returns the breakdown by level, "
+             "because this chart has several defensible answers to \"how many "
+             "people\" and one number alone is how a right answer gets spoken "
+             "as a wrong one. Prefer this over run_sql for any count of "
+             "positions, chairs, deans or vice chancellors.",
+             {"level": {"type": "string",
+                        "description": ("chancellor, vice chancellor, dean or "
+                                        "chair. Omit for the whole chart.")}}),
+            ("org_person",
+             "One named person's position, who they report to, and where it is "
+             "written. Use for \"who is the chair of X\", \"who does Dr. Garcia "
+             "report to\", \"what is the dean of Engineering's name\".",
+             {"name": {"type": "string",
+                       "description": "A person's name or a position title."}}),
+            ("course_prereqs",
+             "What a course requires, directly and transitively. Use for \"what "
+             "does AI 301 require\", \"what do I need before AI 405\", \"what is "
+             "the prerequisite chain for the capstone\". Returns direct "
+             "prerequisites, the full transitive chain, and any non-course "
+             "requirement such as a unit count.",
+             {"code": {"type": "string",
+                       "description": "Course code, e.g. 'AI 301'."},
+              "depth": {"type": "integer",
+                        "description": "How many prerequisite hops to follow. Default 6."}}),
+            ("branch_count",
+             "How many branches the directory lists, overall or on one island. "
+             "Use for \"how many branches are there\", \"how many in Luzon\", "
+             "\"how many 24/7 stores on Mindanao\". Checks the islands against "
+             "the document's own TOTAL row and reports needs_review if they "
+             "disagree.",
+             {"island": {"type": "string",
+                         "description": "Luzon, Visayas or Mindanao. Omit for the total."}}),
+        )
+        for name, description, props in tools:
+            schema = {"type": "object", "properties": props,
+                      "required": [k for k in props if k in ("name", "code")]}
+            self.tools.append(self._make_local_tool(name, description, schema))
 
     def _make_local_tool(self, name: str, description: str,
                          schema: dict) -> Callable:
@@ -1697,6 +1770,15 @@ class ToolBridgeProcessor(FrameProcessor):
                 text = await self._caption_image(call_args)
                 await self._deliver(params, name, text, started, call_args)
                 return
+            # The typed answer tools (Phase C). Also served by WanDog itself,
+            # and also handled before the MCP dispatch. A tool that ran is
+            # recorded on the verifier's evidence buffer so Phase E can compare
+            # the number the model says against the number the tool returned.
+            if name in _RELATION_TOOLS:
+                text = self._relation_tool(name, call_args)
+                self._last_relation = _relation_value(text)
+                await self._deliver(params, name, text, started, call_args)
+                return
             if path_hint is not None:
                 if self.guard.bus is not None:
                     # Mirror guard.handle's two events, including the
@@ -1802,6 +1884,50 @@ class ToolBridgeProcessor(FrameProcessor):
         _handler.__onit_schema__ = schema  # type: ignore[attr-defined]
         _handler.__onit_server__ = getattr(server, "server_name", None) or server.name  # type: ignore[attr-defined]
         return _handler
+
+    def _relation_tool(self, name: str, call_args: dict) -> str:
+        """Run one typed answer tool against this session's tables.sqlite3.
+
+        The corpus is resolved the same way `run_sql` resolves it, because a
+        typed tool that looked in a different directory than the SQL tool would
+        answer about a different corpus than the one the model just queried.
+
+        Never raises: a tool failure is a sentence the model can read and act
+        on, not an exception that kills the turn.
+        """
+        import json
+
+        import relations
+
+        try:
+            corpus = config.MCP_DOCUMENTS_PATH or config.MCP_DATA_PATH
+            db_path = os.path.join(corpus, "tables.sqlite3")
+            if not os.path.exists(db_path):
+                return json.dumps({
+                    "status": "not_found",
+                    "note": (f"no table database in {corpus}; the corpus holds "
+                             f"no document with tables"),
+                    "value": None})
+            if name == "org_count":
+                result = relations.org_count(db_path,
+                                             str(call_args.get("level") or ""))
+            elif name == "org_person":
+                result = relations.org_person(db_path,
+                                              str(call_args.get("name") or ""))
+            elif name == "course_prereqs":
+                depth = call_args.get("depth")
+                result = relations.course_prereqs(
+                    db_path, str(call_args.get("code") or ""),
+                    int(depth) if depth else 0)
+            elif name == "branch_count":
+                result = relations.branch_count(
+                    db_path, str(call_args.get("island") or ""))
+            else:
+                result = {"status": "error", "note": f"unknown tool {name}"}
+        except Exception as exc:  # noqa: BLE001 - a failure is a sentence
+            result = {"status": "error",
+                      "note": f"{type(exc).__name__}: {exc}", "value": None}
+        return json.dumps(result, ensure_ascii=False, default=str)
 
     async def _caption_image(self, call_args: dict) -> str:
         """Describe one picture that the corpus could not read. WanDog's own tool.
@@ -2046,7 +2172,35 @@ _RETRIEVAL_TOOLS = frozenset({
     "local_search", "search_document", "read_file", "index_documents",
     "result_read", "result_grep", "extract_tables", "grep", "find_files",
     "search_directory", "get_document_context",
+    # The typed answer tools (Phase C). Their result IS the evidence: it was
+    # produced by a query over the corpus, so the verifier must be able to see
+    # it, and Phase E's count check compares the spoken number against it.
+    "org_count", "org_person", "course_prereqs", "branch_count",
 })
+
+# The four typed tools, named once so the registration, the dispatch and the
+# verifier's evidence list cannot drift apart.
+_RELATION_TOOLS = frozenset({
+    "org_count", "org_person", "course_prereqs", "branch_count",
+})
+
+
+def _relation_value(text: str):
+    """The `value` field of a typed tool's result, or None.
+
+    Used by the deterministic count check in Phase E. It reads the tool's own
+    JSON rather than re-running the query, so the number compared against the
+    answer is the number the model was actually shown.
+    """
+    try:
+        import json
+        payload = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("value")
+    return value if isinstance(value, (int, float)) else None
 
 
 def build_bridge(guard: Optional[Guard] = None) -> Optional[ToolBridgeProcessor]:

@@ -41,6 +41,17 @@ EXPECTED = {
     "document_coverage",
 }
 
+# Tools WanDog serves itself, which OnIt's source cannot know about. They are
+# checked against the LIVE bridge only: comparing them to OnIt's @mcp.tool list
+# would fail on every run, and a test that always fails is a test nobody reads.
+# Named here for the same reason as EXPECTED -- a silent disappearance must
+# fail this file rather than quietly shrink the toolset.
+LOCAL_TOOLS = {
+    "caption_image",                       # ME4: the corpus's image placeholder
+    # ME4-zip rebuild, phase C: the typed answer tools.
+    "org_count", "org_person", "course_prereqs", "branch_count",
+}
+
 
 # OnIt renamed its package from src/ to onit/ (commit 7a5dfd5), so a checkout
 # of either era is a valid ONIT_REPO. Both are tried.
@@ -148,7 +159,7 @@ async def main() -> int:
     print("  " + ", ".join(sorted(actual)))
 
     missing = EXPECTED - actual
-    extra = actual - EXPECTED
+    extra = actual - EXPECTED - LOCAL_TOOLS
 
     ok = True
     if missing:
@@ -160,6 +171,11 @@ async def main() -> int:
         print("      add them to EXPECTED so a future removal is caught.")
     if from_src and from_src != EXPECTED:
         print("\nFAIL: OnIt's source and this test's EXPECTED list disagree")
+        ok = False
+    # The local half, against the live bridge only.
+    missing_local = LOCAL_TOOLS - actual
+    if missing_local:
+        print(f"\nFAIL: WanDog's own tools are missing: {sorted(missing_local)}")
         ok = False
 
     print("\n" + ("PASS: tool parity holds" if ok else "SOME FAILED"))

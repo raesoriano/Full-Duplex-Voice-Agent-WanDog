@@ -1059,7 +1059,22 @@ TOOLS_SYSTEM_PROMPT = (
     "Ranking passages answers a question about one file; coverage returns "
     "every document that has the entity, with counts and locators. Set "
     "`depth=1` to also see what travels with it -- the sibling methods, the "
-    "sheet that uses it."
+    "sheet that uses it. "
+    # Counting. This is the failure the whole typed-tool layer exists to
+    # remove: asked "how many department chairs", the model reads the chart's
+    # names as a passage and counts them by eye, and a passage of 24 names with
+    # 13 chairs among them has no way to be counted correctly. The tools below
+    # answer from a query, and a query can be right.
+    "Never count by reading. If a question asks how many of something, call "
+    "the tool that counts it rather than tallying names you can see: "
+    "`org_count` for positions, chairs, deans and vice chancellors; "
+    "`branch_count` for branches and stores; `course_prereqs` for what a "
+    "course requires. Each returns a `value` and the `evidence` it came from, "
+    "and a count you got from a tool is one you can cite. If no tool covers "
+    "the count, say which number you are reading and from where. "
+    "For a person's position or manager, use `org_person`; for the prerequisite "
+    "chain of a course, use `course_prereqs` with the course code exactly as "
+    "the document writes it, e.g. \"AI 301\"."
 )
 
 

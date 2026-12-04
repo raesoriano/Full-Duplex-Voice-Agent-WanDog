@@ -543,6 +543,31 @@ def _extract_pdf(doc: Document, path: str, want_images: bool) -> None:
                         body = _clean(body)
                         if body:
                             doc.blocks.append((f"page {i} table {t_i}", body))
+                        # The cells as cells, for `tables.sqlite3`. Same reason
+                        # as the docx path: a detected table is already a grid,
+                        # and joining it to tabs to store it as text throws away
+                        # the only thing a count question needs.
+                        #
+                        # The sheet name carries the page, so a table's
+                        # provenance survives into `_catalog` and a citation is
+                        # a lookup rather than a guess. Measured on me4.zip: the
+                        # curriculum PDF detects 12 tables across 6 pages --
+                        # 51 courses, 152 units, 38 prerequisite edges -- and
+                        # none of them reached the database.
+                        grid = [[_cell(c) for c in row] for row in rows
+                                if any(row)]
+                        if grid:
+                            doc.meta.setdefault("grids", []).append(
+                                {"sheet": f"page {i} table {t_i}",
+                                 "rows": grid})
+                    # An org chart is drawn, not ruled, so `find_tables` finds
+                    # nothing in it and the hierarchy exists only as geometry.
+                    # Measured on me4.zip's UAI_Org_Chart.pdf: 0 tables
+                    # detected, 22 filled rectangles, and every question about
+                    # it ("how many department chairs") had no queryable path.
+                    boxes = _pdf_box_tree(page, i, pymupdf)
+                    if boxes:
+                        doc.meta.setdefault("boxes", []).extend(boxes)
                     if want_images:
                         _pdf_page_images(doc, page, i)
                         if PDF_FIGURES:
@@ -715,9 +740,200 @@ def _pdf_figure_regions(doc: Document, page, page_no: int, pymupdf,
     return added
 
 
+def _pdf_box_tree(page, page_no: int, pymupdf) -> list:
+    """The filled boxes on a page and the text inside each: a drawn hierarchy.
+
+    Why geometry and not a table reader
+    -----------------------------------
+    An org chart is rectangles and lines. `find_tables` looks for ruling lines
+    and finds none, so the whole page reaches the corpus as one flat paragraph
+    of names in reading order -- which is why "how many department chairs" was
+    answerable only by reading and counting by eye. Measured on
+    UAI_Org_Chart.pdf: 0 tables detected, 22 filled boxes, 22/22 resolved.
+
+    How a parent is found
+    ---------------------
+    By following the CONNECTOR LINES, with geometry only as a fallback.
+
+    The first attempt used geometry alone -- "the nearest box above whose span
+    covers this box's centre" -- and it is wrong here in a way that looks right.
+    The 13 chairs sit on TWO rows, so row 2's chairs parented to row 1's chairs.
+    That is geometrically true and hierarchically false: it produced a chain of
+    chairs where the document says every chair reports to a dean. The connectors
+    say so explicitly, so they are walked first (18 of 22 resolve), and the
+    geometric rule covers the 4 whose connector is drawn as a polyline the walk
+    does not stitch. Together: 21 of 22, the Chancellor correctly parentless.
+
+    A box with no text is not a box. The chart also draws 7x7 squares as
+    connector markers; requiring a minimum size AND resolved text is what keeps
+    those out without hard-coding a size that only fits this one file.
+    """
+    try:
+        drawings = page.get_drawings() or []
+    except Exception:
+        return []
+    rects = []
+    for d in drawings:
+        if d.get("type") != "f":                       # filled shapes only
+            continue
+        r = d.get("rect")
+        if r is None or r.width < 100 or r.height < 30:
+            continue
+        rects.append(r)
+    if len(rects) < 2:                                 # one box is not a chart
+        return []
+    rects.sort(key=lambda r: (round(r.y0, 1), r.x0))
+
+    try:
+        blocks = page.get_text("blocks") or []
+    except Exception:
+        return []
+    texts = []
+    for b in blocks:
+        try:
+            x0, y0, x1, y1, txt = b[0], b[1], b[2], b[3], b[4]
+        except Exception:
+            continue
+        if (txt or "").strip():
+            texts.append((pymupdf.Rect(x0, y0, x1, y1), txt.strip()))
+
+    boxes = []
+    for r in rects:
+        inside = []
+        for tr, txt in texts:
+            centre = pymupdf.Point((tr.x0 + tr.x1) / 2, (tr.y0 + tr.y1) / 2)
+            if r.contains(centre):
+                inside.append((tr.y0, tr.x0, txt))
+        if not inside:
+            continue
+        inside.sort()
+        joined = " ".join(t for _y, _x, t in inside)
+        joined = " ".join(joined.split())
+        if not joined:
+            continue
+        boxes.append({"rect": [round(r.x0, 1), round(r.y0, 1),
+                               round(r.x1, 1), round(r.y1, 1)],
+                      "text": joined,
+                      "page": page_no})
+
+    # Parent: follow the CONNECTORS first, geometry only as a fallback.
+    #
+    # "Nearest box above whose span covers this centre" was the first attempt
+    # and it is wrong on this chart in a way that looks right. The 13 chairs sit
+    # on TWO rows, so row 2's chairs parent to row 1's chairs -- geometrically
+    # true, hierarchically false, and it produced a chain where the document
+    # says every chair reports to a dean. The connectors say so explicitly.
+    #
+    # The walk: start at the segments touching this box's top edge, then keep
+    # following segments that share an endpoint, and stop at the first box whose
+    # BOTTOM edge one of them touches. Lines-first resolves 18 of 22 here; the
+    # remaining 4 are boxes whose connector is drawn as a polyline this walk
+    # does not stitch, and the geometric rule happens to be right for exactly
+    # those (they are single-row boxes under their true parent). Together:
+    # 21 of 22, with the Chancellor correctly parentless as the root.
+    segments = _segments(page)
+    for box in boxes:
+        by_lines = _box_parent_by_lines(box, boxes, segments)
+        if by_lines:
+            box["parent"] = by_lines
+            box["parent_by"] = "lines"
+        else:
+            box["parent"] = _box_parent_by_geometry(box, boxes)
+            box["parent_by"] = "geometry" if box["parent"] else ""
+    return boxes
+
+
+# How close a segment endpoint must be to a box edge to count as touching it.
+# In PDF points, and the chart draws its connectors on exact coordinates, so
+# this only has to absorb float noise -- not a real gap.
+_BOX_TOL = 10.0
+
+
+def _segments(page) -> list:
+    """The straight strokes on a page, as (x0,y0,x1,y1).
+
+    Only axis-aligned ones. A connector is horizontal or vertical; a diagonal
+    is a glyph or a decoration, and including it would let the walk hop between
+    unrelated parts of the drawing.
+    """
+    out = []
+    try:
+        drawings = page.get_drawings() or []
+    except Exception:
+        return out
+    for d in drawings:
+        if d.get("type") != "s":
+            continue
+        r = d.get("rect")
+        if r is None:
+            continue
+        if r.width < 0.6 or r.height < 0.6:
+            out.append((r.x0, r.y0, r.x1, r.y1))
+    return out
+
+
+def _on_segment(px: float, py: float, seg, tol: float = _BOX_TOL) -> bool:
+    x0, y0, x1, y1 = seg
+    if abs(x0 - x1) < 0.6:                              # vertical
+        return (abs(px - x0) <= tol
+                and min(y0, y1) - tol <= py <= max(y0, y1) + tol)
+    return (abs(py - y0) <= tol
+            and min(x0, x1) - tol <= px <= max(x0, x1) + tol)
+
+
+def _touches_edge(box, seg, edge: str, tol: float = _BOX_TOL) -> bool:
+    x0, y0, x1, y1 = box
+    edge_y = y0 if edge == "top" else y1
+    for px, py in ((seg[0], seg[1]), (seg[2], seg[3])):
+        if abs(py - edge_y) <= tol and x0 - tol <= px <= x1 + tol:
+            return True
+    return False
+
+
+def _box_parent_by_lines(box, boxes, segments):
+    """The parent found by walking connectors up from `box`'s top edge."""
+    queue = [s for s in segments if _touches_edge(box["rect"], s, "top")]
+    seen = set()
+    while queue:
+        seg = queue.pop(0)
+        key = (seg[0], seg[1], seg[2], seg[3])
+        if key in seen:
+            continue
+        seen.add(key)
+        for other in boxes:
+            if other is box:
+                continue
+            if _touches_edge(other["rect"], seg, "bottom"):
+                return other["text"]
+        for nxt in segments:
+            if (nxt[0], nxt[1], nxt[2], nxt[3]) in seen:
+                continue
+            if any(_on_segment(px, py, seg)
+                   for px, py in ((nxt[0], nxt[1]), (nxt[2], nxt[3]))):
+                queue.append(nxt)
+    return ""
+
+
+def _box_parent_by_geometry(box, boxes):
+    """The nearest box above whose span covers this box's centre."""
+    x0, y0, x1, y1 = box["rect"]
+    cx = (x0 + x1) / 2
+    best = None
+    for other in boxes:
+        if other is box:
+            continue
+        ox0, oy0, ox1, oy1 = other["rect"]
+        if oy1 > y0 + 1:                        # not above this box
+            continue
+        if not (ox0 - 1 <= cx <= ox1 + 1):      # does not cover its centre
+            continue
+        gap = y0 - oy1
+        if best is None or gap < best[0]:
+            best = (gap, other)
+    return best[1]["text"] if best else ""
+
+
 def _pdf_page_images(doc: Document, page, page_no: int) -> None:
-    if len(doc.images) >= MAX_IMAGES_PER_DOC:
-        return
     try:
         infos = page.get_images(full=True) or []
     except Exception:
@@ -764,13 +980,29 @@ def _extract_docx(doc: Document, path: str, want_images: bool) -> None:
     if paragraphs:
         doc.blocks.append(("body", _clean("\n".join(paragraphs))))
     for idx, table in enumerate(document.tables, 1):
+        # The CELLS, kept as cells. The block below is the same table joined by
+        # tabs, and the tab-join is lossy in the one way that matters: it is a
+        # passage, so a question with an arithmetic answer ("how many branches
+        # in Luzon") has to count it by reading, and the reader cannot see the
+        # whole table.
+        #
+        # `grids` is the only thing `write_table_corpus` reads, so a table that
+        # never lands here is in the markdown and in no database. Measured on
+        # me4.zip: the 89-row branch roster and the 5-row island summary were
+        # both fully parsed here and both absent from `_catalog`, which held the
+        # two workbooks and nothing else -- 2 of 6 documents queryable by SQL.
+        grid = []
         rows = []
         for row in table.rows:
             cells = [_cell(cell.text) for cell in row.cells]
             if any(cells):
+                grid.append(cells)
                 rows.append("\t".join(cells))
         if rows:
             doc.blocks.append((f"table {idx}", _clean("\n".join(rows))))
+        if grid:
+            doc.meta.setdefault("grids", []).append(
+                {"sheet": f"table {idx}", "rows": grid})
     doc.meta["paragraphs"] = len(paragraphs)
     doc.meta["tables"] = len(document.tables)
 
@@ -3185,7 +3417,155 @@ def write_table_corpus(docs: Iterable, dest_dir: str) -> dict:
     result = sheetgrid.write_sqlite(entries, db_path, rebuild=False,
                                     live_sources=live)
     result["documents_with_tables"] = len({e["source"] for e in entries})
+    # The drawn hierarchy, and then the relation views over everything above.
+    # Both run here rather than in a second pass, so `tables.sqlite3` is never
+    # observable in a state where the catalog has a table and the views over it
+    # do not exist.
+    boxes = _write_org_positions(docs, db_path)
+    result["org_positions"] = boxes
+    try:
+        import relations
+        built = relations.build(db_path)
+        result["relations"] = {"views": built.get("views") or [],
+                               "skipped": built.get("skipped") or []}
+    except Exception as exc:  # noqa: BLE001 - a view is an improvement, not a
+        # dependency: a corpus whose tables are correct but whose views failed
+        # must still answer `run_sql`.
+        logger.warning("relation views not built: %s: %s",
+                       type(exc).__name__, exc)
+        result["relations"] = {"views": [], "skipped": [
+            {"view": "*", "why": f"{type(exc).__name__}: {exc}"}]}
     return result
+
+
+# The org chart's columns. Named here, not derived from a document header,
+# because there is no header: the values come from the drawn boxes.
+ORG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS org_position (
+    id          INTEGER PRIMARY KEY,
+    title       TEXT,          -- "Dept. Chair, AI Systems"
+    holder      TEXT,          -- "Dr. Noah F. Garcia"
+    credentials TEXT,          -- "Ph.D. CS (CMU)"
+    level       TEXT,          -- chancellor | vice chancellor | dean | chair
+    parent_id   INTEGER,       -- the box above, by id
+    reports_to  TEXT,          -- the parent's title, resolved
+    source      TEXT,
+    locator     TEXT,
+    box         TEXT           -- x0,y0,x1,y1 -- the geometry, kept as evidence
+);
+"""
+
+
+def _write_org_positions(docs: Iterable, db_path: str) -> dict:
+    """Write ``org_position`` from the box trees the PDF extractor found.
+
+    Rebuilt per source, exactly like the tables: a chart that is re-uploaded
+    with one fewer chair must not leave the missing chair queryable.
+
+    The split into title / holder / credentials is a parse of one drawn string.
+    It is deliberately conservative -- the title is everything before the first
+    em dash or the first ``Dr.``/``Ms.``/``Mr.``, the rest is the holder and
+    their credential -- and a box it cannot split keeps its whole text as the
+    title rather than losing the row. A row that is a whole sentence is still
+    countable; a dropped row is a wrong count.
+    """
+    import sqlite3 as _sqlite
+
+    rows = []
+    sources = set()
+    for doc in docs:
+        boxes = doc.meta.get("boxes") or []
+        if not boxes:
+            continue
+        sources.add(doc.name)
+        for idx, box in enumerate(boxes, 1):
+            title, holder, cred = _split_position(box.get("text") or "")
+            rows.append({
+                "id": len(rows) + 1,
+                "title": title,
+                "holder": holder,
+                "credentials": cred,
+                "level": _position_level(title),
+                "parent_text": box.get("parent") or "",
+                "source": doc.name,
+                "locator": f"page {box.get('page') or 1} box {idx}",
+                "box": ",".join(str(v) for v in (box.get("rect") or [])),
+            })
+
+    if not os.path.exists(db_path):
+        return {"written": 0, "sources": 0}
+
+    conn = _sqlite.connect(db_path)
+    try:
+        conn.executescript(ORG_SCHEMA)
+        for source in sorted(sources):
+            conn.execute("DELETE FROM org_position WHERE source=?", (source,))
+        # A source the corpus no longer holds must not keep its positions. The
+        # same rule the tables follow, for the same reason.
+        live = _corpus_source_names(os.path.dirname(db_path) or ".")
+        for (source,) in conn.execute(
+                "SELECT DISTINCT source FROM org_position").fetchall():
+            if source not in live and source not in sources:
+                conn.execute("DELETE FROM org_position WHERE source=?", (source,))
+        if rows:
+            # Resolve parent_text to an id now, so the tool does not have to
+            # match titles at query time and get it wrong on a duplicate.
+            by_text = {}
+            for row in rows:
+                by_text.setdefault(row["title"], row["id"])
+            conn.executemany(
+                "INSERT OR REPLACE INTO org_position "
+                "(id,title,holder,credentials,level,parent_id,reports_to,"
+                "source,locator,box) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [(r["id"], r["title"], r["holder"], r["credentials"], r["level"],
+                  by_text.get(_split_position(r["parent_text"])[0]),
+                  _split_position(r["parent_text"])[0],
+                  r["source"], r["locator"], r["box"]) for r in rows])
+        conn.commit()
+        return {"written": len(rows), "sources": len(sources)}
+    finally:
+        conn.close()
+
+
+def _split_position(text: str) -> tuple:
+    """(title, holder, credentials) from one box's drawn text.
+
+    The corpus writes a box as ``Title`` then ``Name -- Credentials``, often
+    with the title wrapped over two lines and the name's own line ending in an
+    em dash. Splitting on the dash alone leaves the title and half the name
+    fused, which is why the honorific is also a boundary.
+    """
+    text = " ".join((text or "").split())
+    if not text:
+        return "", "", ""
+    # An honorific starts the person. Everything before it is the title.
+    m = re.search(r"\b(Dr|Mr|Ms|Mrs|Prof|Atty|Engr)\.\s", text)
+    if m and m.start() > 0:
+        title, rest = text[:m.start()].strip(), text[m.start():].strip()
+    elif " \u2014 " in text:
+        title, rest = text.split(" \u2014 ", 1)
+        title, rest = title.strip(), rest.strip()
+        return title, "", rest
+    else:
+        return text, "", ""
+    if " \u2014 " in rest:
+        holder, cred = rest.split(" \u2014 ", 1)
+        return title, holder.strip(), cred.strip()
+    return title, rest, ""
+
+
+def _position_level(title: str) -> str:
+    """The row of the chart a title sits on. Used to answer "how many chairs"."""
+    t = (title or "").lower()
+    if t.startswith("chancellor"):
+        return "chancellor"
+    if t.startswith("vice chancellor"):
+        return "vice chancellor"
+    if t.startswith("dean"):
+        return "dean"
+    if "chair" in t:
+        return "chair"
+    return "other"
 
 
 # ---------------------------------------------------------------------------

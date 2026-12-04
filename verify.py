@@ -472,10 +472,65 @@ def append_note(answer: str, note: str, prefix: str = NOTE_PREFIX) -> str:
 # ---------------------------------------------------------------------------
 # The entry point
 # ---------------------------------------------------------------------------
+# A question that asks for a number. Used only to decide whether the
+# deterministic count check applies -- not to route anything, which is the
+# model's job. "How many", "number of", "count of", "total number".
+_COUNT_QUESTION_RE = re.compile(
+    r"\b(how many|how much|number of|count of|total number|how often)\b",
+    re.IGNORECASE)
+
+
+def check_count(answer: str, expected, task: str = "") -> Optional[str]:
+    """A sentence when the answer's number disagrees with the tool's, else None.
+
+    Why this exists, and why it is not a verdict call
+    -------------------------------------------------
+    ``verify_answer`` compares the draft against retrieved PASSAGES. A passage
+    can confirm that a sentence is plausible; it cannot confirm that "48" is
+    the right count, because the passage holds the table and the verifier does
+    not count it. So a wrong count is exactly the class of error the
+    fact-checker structurally cannot catch -- and it is the class the agent was
+    failing.
+
+    This check is deterministic and free: when a typed tool ran this turn and
+    returned a ``value``, the number in the answer must be that value.
+
+    What it deliberately does NOT do
+    --------------------------------
+    It does not police every number. An answer legitimately carries other
+    figures -- units, years, dates -- and flagging those would make the check
+    noisy enough to be ignored, which is worse than not having it. The caller
+    passes ``expected_count`` only when the question was a count question and a
+    typed tool answered it, so an unrelated "3" in prose is not compared
+    against a chair count.
+    """
+    if expected is None:
+        return None
+    try:
+        want = int(round(float(expected)))
+    except (TypeError, ValueError):
+        return None
+    # Only when the QUESTION asked for a count. An answer to "how many chairs"
+    # that also mentions "152 units" is a different sentence, and comparing its
+    # numbers against a chair count would flag a correct answer -- noise that
+    # teaches the reader to ignore the check.
+    if task and not _COUNT_QUESTION_RE.search(task):
+        return None
+    text = (answer or "").strip()
+    if not text:
+        return None
+    numbers = {int(n) for n in re.findall(r"\b\d[\d,]*\b", text.replace(",", ""))}
+    if not numbers or want in numbers:
+        return None
+    return (f"the count in this answer is {sorted(numbers)} but the query "
+            f"returned {want}")
+
+
 def verify_answer(*, task: str, answer: str, passages: list,
                   mode: str = "docs",
                   deadline: Optional[float] = None,
-                  log: Optional[Callable] = None) -> dict:
+                  log: Optional[Callable] = None,
+                  expected_count=None) -> dict:
     """Check a draft against the passages it was written from.
 
     Returns ``{answer, verdict, issues, note, checked, elapsed, reason,
@@ -510,6 +565,22 @@ def verify_answer(*, task: str, answer: str, passages: list,
         out["elapsed"] = round(time.time() - t0, 3)
         out["reason"] = reason
         return out
+
+    # The deterministic count check runs FIRST, before every model-based gate,
+    # because it is free and because it catches the one class of error the
+    # verdict call structurally cannot: a number that came from nowhere. A
+    # typed tool that ran this turn knows the right answer; if the draft says
+    # something else, no passage and no verdict can rescue it.
+    if expected_count is not None:
+        mismatch = check_count(answer, expected_count, task=task)
+        if mismatch:
+            _log(f"count check failed: {mismatch}", "warning")
+            out["issues"] = [{"kind": "count", "detail": mismatch}]
+            out["note"] = mismatch
+            out["checked"] = True
+            out["verdict"] = "count-mismatch"
+            out["answer"] = append_note(answer, mismatch)
+            return _finish("count check")
 
     if not needs_verification(answer):
         _log("fact-check skipped: the answer asserts nothing checkable")
