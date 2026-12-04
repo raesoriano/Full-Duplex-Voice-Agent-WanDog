@@ -278,12 +278,46 @@ asyncio.run(main())
     check("the server was reached at all", bool(statuses), str(statuses)[:120])
 
 
+# ---------------------------------------------------------------------------
+# 5. hybrid mode is not a licence to answer from memory
+# ---------------------------------------------------------------------------
+def test_hybrid_prompt_forbids_unlabelled_recall() -> None:
+    """The hybrid block must name the refusal, not only the web label.
+
+    Measured 2026-12-04 on a freshly downloaded corpus: "what is the speed of
+    light on Mars" in hybrid mode came back ``299,792,458 m/s`` with **zero
+    tool calls** and no label. The model had not searched and had not fetched
+    anything, so the answer was parametric memory presented as an answer about
+    the user's documents -- the one failure a reader cannot detect.
+
+    The old block said "only when the documents are silent may you use the
+    web", which quietly licenses recall: nothing in it says the documents must
+    be LOOKED AT first, and nothing says a memory is not a web result. So this
+    asserts the three clauses that close it, in the block the model is given.
+    """
+    import modes
+    block = modes.prompt_block(modes.MODE_HYBRID, has_corpus=True)
+    low = block.lower()
+    check("hybrid block exists", bool(block.strip()))
+    check("it demands a search before 'silent'",
+          "search the documents before" in low, "no look-first clause")
+    check("it requires a web TOOL for a web claim",
+          "did not call a web tool" in low, "recall still looks like the web")
+    check("it names the refusal", "not in the files you gave me" in low,
+          "no refusal sentence to fall back on")
+    # And it must not have been pasted over docs mode, which is stricter.
+    docs = modes.prompt_block(modes.MODE_DOCS, has_corpus=True).lower()
+    check("docs mode keeps its own refusal clause",
+          "not in the" in docs and "do not fill the gap" in docs)
+
+
 def main() -> int:
     print("Refusal, not invention -- the pipeline must not hide an empty page")
     test_tool_call_is_not_an_empty_stream()
     test_cap_per_file_returns_a_page()
     test_local_search_server_binds_toolkit()
     test_absent_query_is_an_empty_page()
+    test_hybrid_prompt_forbids_unlabelled_recall()
 
     print()
     if FAILURES:

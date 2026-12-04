@@ -164,6 +164,17 @@ The user gave you documents. Answer from them first.
   the answer auditable rather than a blur of two sources.
 - Never present a web result as though it came from a document, and never let
   a web result override something the documents state plainly.
+- **"Silent" means you looked and found nothing.** Search the documents before
+  you conclude they are silent -- one `local_search` is the minimum, and
+  `search_document` when a hit is close but does not answer. An answer with no
+  tool call at all is never a documents-first answer.
+- **The web is the only permitted fallback, and it must be fetched.** If you
+  did not call a web tool, you have no web result, so you have nothing to
+  offer and the answer is a refusal: "that is not in the files you gave me."
+  Do not answer a question about the user's documents out of your own
+  knowledge, and do not guess a number. Recalling a fact you already know is
+  not the web, and it is not allowed here -- it cannot be audited, and it is
+  the one failure the user cannot see.
 """
 
 _PROMPT_OPEN = ""      # ME3 behaviour: unchanged, no extra block

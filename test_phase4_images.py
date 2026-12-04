@@ -45,14 +45,28 @@ def check(label: str, cond: bool, detail: str = "") -> None:
 
 
 def _sample_dir() -> Path:
+    """The ME4 sample folder, found rather than assumed.
+
+    The sample set is not committed (6 MB of pptx), so it is either named by
+    ``ME4_SAMPLE_DIR`` or discovered. The old body named one absolute path
+    (``/home/raesoriano/sandbox/me4_sample_data``); the day that folder was
+    cleared or the zip was unpacked somewhere else, three suites failed with
+    "no such file or folder" -- a red test that said nothing about the code.
+    So: probe the layouts that actually occur (unpacked in place, unpacked one
+    level up, downloaded into a dated folder) and return the first that holds
+    the workbook.
+    """
     named = os.environ.get("ME4_SAMPLE_DIR")
     if named:
         return Path(named)
-    base = Path("/home/raesoriano/sandbox/me4_sample_data")
-    for candidate in (base / "me4_sample_data", base):
-        if (candidate / "02 Roots of Equations.pptx").exists():
-            return candidate
-    return base
+    here = Path(__file__).resolve().parent
+    probes = [here / "me4_sample_data", here / "me4_sample_data" / "me4_sample_data"]
+    probes += sorted(here.parent.glob("*/me4_sample_data"))
+    probes += sorted(here.parent.glob("me4_sample_data*"))
+    for p in probes:
+        if (p / "RF Q1.xlsx").is_file():
+            return p
+    return here / "me4_sample_data"
 
 
 def _fake_document(path: Path, name: str = "deck.pptx") -> Path:
