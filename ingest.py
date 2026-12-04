@@ -79,6 +79,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 import config
+import graphlite
 import sheetgrid
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,31 @@ LEGACY_EXT = {".doc", ".ppt"}          # needs LibreOffice; refused with a sente
 
 SUPPORTED_EXT = (TEXT_EXT | CSV_EXT | PDF_EXT | DOCX_EXT | PPTX_EXT
                  | XLSX_EXT | XLS_EXT | IMAGE_EXT | AUDIO_EXT | ARCHIVE_EXT)
+
+# The file that marks a directory as THIS module's own picture output.
+#
+# ``ingest_file`` writes extracted pictures to ``<jail>/images/``, and a jail is
+# routinely the folder being ingested (the dashboard uploads into the session
+# jail; ``me4_qa`` passes ``jail_dir=corpus``). So the next walk of that folder
+# found the 53 pictures it had just written, ingested each as a document of its
+# own, and produced 395 chunks from a corpus that is 169 clean -- measured on
+# ``me4_sample_data/``, where the nested ``me4_sample_data/images/`` had been
+# re-read as 53 separate documents.
+#
+# A NAME cannot decide this: a user is entitled to a folder called ``images``
+# holding 53 real photographs, and skipping it would silently lose them. So the
+# writer marks its own output and the walk skips only a marked directory.
+#
+# The marker lives BESIDE ``images/``, not inside it. Inside, every reader that
+# globs that directory counts it as a picture -- measured: five caption tests
+# failed with "assert 5 == 4", the fifth file being the marker. A directory of
+# pictures should contain only pictures.
+IMAGE_DIR_MARKER = ".wandog-extracted-images"
+
+# The marker's name inside a jail: "<jail>/.wandog-extracted-images" names the
+# directory "<jail>/images" as this module's output.
+def _marker_path(jail_dir: str) -> str:
+    return os.path.join(jail_dir, IMAGE_DIR_MARKER)
 
 # Magic-byte prefixes for the formats where the extension can lie. Not a full
 # libmagic: the point is to catch "report.pdf" that is really a zip, and
@@ -1685,6 +1711,49 @@ def _ocr_pdf_page(path: str, page_no: int) -> str:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _mark_image_dir(img_root: str) -> None:
+    """Claim ``<jail>/images`` as this module's picture output, once.
+
+    The marker is written beside the directory, and its content is the
+    directory's own name, so a jail can be read without guessing which of its
+    folders this module wrote. Cheap: after the first ingest this is a
+    ``stat``.
+    """
+    marker = _marker_path(os.path.dirname(os.path.abspath(img_root)))
+    if os.path.exists(marker):
+        return
+    try:
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write(os.path.basename(img_root) + "\n")
+            fh.write(
+                "Pictures extracted by WanDog's ingester (ingest.py).\n"
+                "That directory is a derived artifact, not input: it is "
+                "skipped when a folder is ingested so the same pictures are "
+                "not re-parsed as new documents.\n")
+    except OSError as exc:
+        logger.debug("could not mark the image directory: %s", exc)
+
+
+def _is_extracted_image_dir(path: str) -> bool:
+    """Is ``path`` a picture directory this module wrote?
+
+    The marker beside it decides, not the name -- see ``IMAGE_DIR_MARKER``. A
+    directory without one is somebody's own folder of pictures and is ingested
+    normally.
+    """
+    marker = _marker_path(os.path.dirname(os.path.abspath(path)))
+    if not os.path.exists(marker):
+        return False
+    try:
+        with open(marker, "r", encoding="utf-8", errors="replace") as fh:
+            named = fh.readline().strip()
+    except OSError:
+        return False
+    # The marker names one directory. A jail with a marked "images/" must not
+    # cause some other folder to be skipped.
+    return named == os.path.basename(os.path.abspath(path))
+
+
 def _safe_stem(text: str) -> str:
     """A filename fragment safe on every filesystem, and short.
 
@@ -1852,6 +1921,7 @@ def see(doc: Document, jail_dir: str, caption: bool = True) -> None:
     img_root = os.path.join(jail_dir, "images")
     try:
         os.makedirs(img_root, exist_ok=True)
+        _mark_image_dir(img_root)
     except OSError:
         img_root = jail_dir
     stem = _safe_stem(Path(doc.source_path).stem) if doc.source_path else "doc"
@@ -2597,6 +2667,42 @@ def write_table_corpus(docs: Iterable, dest_dir: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# The cross-file copy: which documents mention what
+# ---------------------------------------------------------------------------
+def write_graph_corpus(docs: Iterable, dest_dir: str) -> dict:
+    """Write ``graph.sqlite3`` beside the markdown: entities and their documents.
+
+    A third artifact, for the same reason the second one exists -- the three
+    answer different questions, and none of them replaces another:
+
+        local_search   which PASSAGE is about this   (ranked, cited)
+        run_sql        what the numbers ARE          (arithmetic)
+        coverage       which DOCUMENTS mention this  (set, across files)
+
+    The third is the one that cannot be derived from the first. Measured on the
+    169-chunk clean corpus, ``local_search`` for "which documents mention
+    Bisection" returns four chunks, all from the deck, and never names the
+    workbook -- which holds four Bisection mentions and a Bisection sheet.
+    Ranking passages cannot answer a question about documents, however large
+    ``top_k`` is.
+
+    The unit of replacement is the SOURCE, exactly as in ``write_table_corpus``:
+    an upload must not delete another document's rows, and a document the
+    corpus no longer holds must not leave its mentions behind.
+    """
+    docs = list(docs)
+    db_path = os.path.join(dest_dir, graphlite.GRAPH_FILENAME)
+    # The corpus directory is the authority on which documents are still there.
+    live = _corpus_source_names(dest_dir)
+    live.update(getattr(d, "name", "") or "" for d in docs)
+    if not docs and not os.path.exists(db_path):
+        return {"db": "", "entities": 0, "edges": 0, "mentions": 0,
+                "size_bytes": 0}
+    return graphlite.write_graph(docs, db_path, live_sources=live,
+                                 rebuild=False)
+
+
+# ---------------------------------------------------------------------------
 # The bulk entry point: a folder, a zip, or one file
 # ---------------------------------------------------------------------------
 def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
@@ -2627,7 +2733,21 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
 
     if src.is_dir():
         candidates = []
-        for root, _dirs, files in os.walk(src):
+        skipped_extracted = []
+        for root, dirs, files in os.walk(src):
+            # Do not walk back into this module's own picture output. The jail
+            # is often the folder being ingested, so a second ingest of the
+            # same folder found the pictures the first one wrote and made a
+            # document out of each -- measured: 395 chunks from a corpus whose
+            # clean size is 169. Pruned in place so os.walk does not descend.
+            keep = []
+            for d in sorted(dirs):
+                path_d = os.path.join(root, d)
+                if _is_extracted_image_dir(path_d):
+                    skipped_extracted.append(path_d)
+                else:
+                    keep.append(d)
+            dirs[:] = keep
             for f in sorted(files):
                 p = os.path.join(root, f)
                 if Path(p).suffix.lower() in SUPPORTED_EXT:
@@ -2635,6 +2755,7 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
         skipped_unsupported = 0
     else:
         candidates = [str(src)]
+        skipped_extracted = []
         skipped_unsupported = 0
 
     started = time.time()
@@ -2668,6 +2789,10 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
     # behind either -- write_table_corpus removes a database no document
     # justifies.
     tables = write_table_corpus(docs, corpus_dir)
+    # And the cross-file index, from the same parse. A document that produced
+    # no blocks is not in the corpus, so it must not put entities in the graph
+    # either -- write_graph_corpus removes a source the corpus no longer holds.
+    graph = write_graph_corpus([d for d in docs if d.blocks], corpus_dir)
 
     return {
         "source": str(src),
@@ -2676,11 +2801,18 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
         "indexed_files": len(written),
         "pruned_files": [os.path.basename(p)
                          for p in getattr(write_text_corpus, "pruned", [])],
+        # Named, not silently dropped: a folder that was skipped is a fact the
+        # caller may need, and "the pictures vanished" and "the pictures were
+        # deliberately not re-ingested" look identical from the outside.
+        "skipped_extracted_dirs": [os.path.basename(p) for p in skipped_extracted],
         "blocks": sum(len(d.blocks) for d in docs),
         "chars": sum(d.total_chars() for d in docs),
         "images": sum(len(d.images) for d in docs),
         "refused": [d.summary() for d in docs if d.kind == "skipped" or d.refusals],
         "corpus_dir": corpus_dir,
+        "graph": {"entities": graph.get("entities", 0),
+                  "edges": graph.get("edges", 0),
+                  "bytes": graph.get("size_bytes", 0)},
         "tables": {"count": len(tables.get("tables") or []),
                    "db": os.path.basename(tables.get("db") or ""),
                    "bytes": tables.get("size_bytes", 0),

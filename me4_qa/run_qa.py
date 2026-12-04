@@ -46,9 +46,21 @@ sys.path.insert(0, str(HERE))
 
 import cases as cases_mod  # noqa: E402
 
-SAMPLE_DIR = Path(os.environ.get(
-    "ME4_SAMPLE_DIR",
-    "/home/raesoriano/sandbox/me4_sample_data/me4_sample_data"))
+# The sample set is not committed. Both layouts occur: the zip unpacks to
+# me4_sample_data/me4_sample_data/ in place, and to me4_sample_data/ one level
+# up. Naming only the first silently graded a corpus built from a missing path.
+def _sample_dir() -> Path:
+    named = os.environ.get("ME4_SAMPLE_DIR")
+    if named:
+        return Path(named)
+    base = Path("/home/raesoriano/sandbox/me4_sample_data")
+    for candidate in (base / "me4_sample_data", base):
+        if (candidate / "RF Q1.xlsx").exists():
+            return candidate
+    return base / "me4_sample_data"
+
+
+SAMPLE_DIR = _sample_dir()
 
 
 # Set once per run by main(); grade() reads it to decide whether the image

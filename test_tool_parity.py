@@ -35,6 +35,10 @@ EXPECTED = {
     # section or range. Named here for the same reason as the rest: a tool
     # that disappears must fail this test rather than quietly leave the set.
     "run_sql", "find_symbol", "read_document",
+    # ME4-mixed phase 4. document_coverage answers "which documents
+    # mention X", which local_search cannot at any top_k: it ranks
+    # passages and a passage belongs to one file.
+    "document_coverage",
 }
 
 

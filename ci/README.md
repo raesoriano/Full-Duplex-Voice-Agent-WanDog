@@ -97,10 +97,10 @@ Once the locator work is committed to OnIt upstream:
 Until then it is the only way CI can test retrieval without testing a checkout
 that is not what this laptop runs.
 
-## `onit-tables.patch` -- the three readers that are not ranked retrieval
+## `onit-tables.patch` -- the four readers that are not ranked retrieval
 
 Applied **after** `onit-locators.patch`, to the same `11a70a2` checkout, because
-both touch `local/search/mcp_server.py`. It adds one module and three tools:
+both touch `local/search/mcp_server.py`. It adds one module and four tools:
 
 | file | what |
 | ----------------------------------------- | ---------------------------------------------- |
@@ -124,6 +124,13 @@ Why the tools exist, in one line each:
   section (`## page 12`, `## sheet Bisection`) or by offset range. A read that
   is cut says where it stopped and carries `next_start`, which is the
   difference between a partial answer and a wrong one.
+* `document_coverage` -- "which DOCUMENTS mention X", which `local_search`
+  cannot answer at any `top_k`: it ranks passages, and a passage belongs to one
+  file. Measured on the 169-chunk CI corpus, `top_k=4` for "which documents
+  mention Bisection" returns four chunks from the deck and never names the
+  workbook, which holds four mentions and a Bisection sheet. Coverage answers
+  from `graph.sqlite3`, written at ingest time, as a set with counts and
+  locators. `depth=1` adds a recursive walk over co-occurrence edges.
 
 The budget is read from `WANDOG_MCP_MODEL_RESULT_CHARS`, which
 `mcp_bridge.py` now sets in the spawned server's environment, so a page cannot

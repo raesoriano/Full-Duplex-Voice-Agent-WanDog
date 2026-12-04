@@ -1,13 +1,30 @@
 diff --git a/src/mcp/servers/tasks/local/search/mcp_server.py b/src/mcp/servers/tasks/local/search/mcp_server.py
-index 739c062..cca9724 100644
+index 739c062..bbfbbdd 100644
 --- a/src/mcp/servers/tasks/local/search/mcp_server.py
 +++ b/src/mcp/servers/tasks/local/search/mcp_server.py
-@@ -58,6 +58,16 @@ try:
- except ImportError:
-     from mcp.servers.tasks.shared import uvicorn_config
+@@ -21,9 +21,13 @@ ingestion + retrieval pipeline modeled on Mistral's Search Toolkit
+ infrastructure: parsing, chunking, BM25 indexing, and (optionally) dense
+ embeddings from any OpenAI-compatible endpoint.
  
-+# The three readers that are not ranked retrieval: SQL over a spreadsheet, a
-+# symbol lookup over source, and a ranged read of one document.
+-2 Core Tools:
++5 Core Tools:
+ 1. index_documents - Ingest a directory of documents into the search index
+ 2. local_search    - Query the index (bm25, dense, or hybrid retrieval)
++3. run_sql         - Read-only SQL over the corpus's spreadsheets, one table
++                     per (sheet, column band), written at ingest time
++4. find_symbol     - Ranked lookup of a Python definition by name
++5. read_document   - One document, whole or by section/offset range
+ 
+ The read-only DOCUMENTS_PATH corpus is indexed once into a shared server-level
+ index reused by all sessions; files a session indexes from its own jail go
+@@ -67,6 +71,18 @@ except ImportError:
+                          DEFAULT_CHUNK_OVERLAP, MAX_DOCUMENT_SUMMARIES,
+                          RRF_K, cap_per_file, file_content_hash)
+ 
++# The three readers that are not ranked retrieval: SQL over a spreadsheet,
++# a symbol lookup over source, and a ranged read of one document. Imported by
++# name so a deployment that ships an older toolkit still starts -- the tools
++# then report the missing module rather than killing the server.
 +try:
 +    from . import tables as tables_mod
 +except ImportError:  # pragma: no cover
@@ -16,29 +33,86 @@ index 739c062..cca9724 100644
 +    except ImportError:
 +        tables_mod = None
 +
- try:
-     from .toolkit import (LocalSearchIndex, DEFAULT_CHUNK_SIZE,
-                           DEFAULT_CHUNK_OVERLAP, MAX_DOCUMENT_SUMMARIES,
-@@ -647,6 +657,258 @@ def _local_search_impl(
-         return json.dumps({"error": str(e), "query": query, "status": "error"})
+ import logging
+ logging.basicConfig(level=logging.ERROR, format='%(asctime)s - %(levelname)s - %(message)s')
+ logger = logging.getLogger(__name__)
+@@ -541,6 +557,43 @@ def _combined_status(base: str) -> dict:
+     }
  
  
 +def _result_budget() -> int:
 +    """The character budget the caller will accept for one tool result.
 +
-+    WanDog sets ``WANDOG_MCP_MODEL_RESULT_CHARS`` and truncates at it in
-+    ``mcp_bridge._cap_for_model``. The server reads the same variable rather
-+    than holding a second opinion: a page sized to 8000 while the bridge cuts
-+    at another number is a page shortened twice, and the second cut is the one
-+    that hides results. 0 disables the cap.
++    WanDog sets ``WANDOG_MCP_MODEL_RESULT_CHARS`` (config.py) and truncates at
++    it in ``mcp_bridge._cap_for_model``. OnIt has no business holding a second
++    opinion, so it reads the same variable and falls back to the same 8000.
++    A bare OnIt deployment that never sets it gets the WanDog default, which
++    is what the search guidance in the prompt already assumes.
 +    """
 +    try:
 +        value = int(os.environ.get("WANDOG_MCP_MODEL_RESULT_CHARS", "8000"))
 +    except (TypeError, ValueError):
-+        return 8000
-+    return value if value > 0 else 8000
++        return toolkit.RESULT_BUDGET_CHARS
++    return value if value > 0 else toolkit.RESULT_BUDGET_CHARS
 +
 +
++def _read_budget() -> int:
++    """The ceiling for ONE document, which is not the ceiling for a page.
++
++    A search page is a handful of short records; a document is the whole file.
++    Measured on the ME4 corpus, the five real documents are 35,025 / 16,310 /
++    9,260 / 8,710 / 6,252 chars, so a reader bounded at the search page size
++    could never return the workbook it was asked for -- it would return the
++    first fifth and the model would conclude the rest did not exist.
++
++    The caller supplies the number (WanDog: ``config.MCP_TOOL_RESULT_CHARS``)
++    and this falls back to 48,000, which covers every file in that corpus with
++    headroom. A read beyond it still reports where it stopped and carries
++    ``next_start``, so the ceiling costs an extra call and never a silent cut.
++    """
++    try:
++        value = int(os.environ.get("WANDOG_MCP_READ_RESULT_CHARS", "48000"))
++    except (TypeError, ValueError):
++        return 48000
++    return value if value > 0 else 48000
++
++
+ def _local_search_impl(
+     query: Optional[str] = None,
+     top_k: int = 5,
+@@ -602,7 +655,14 @@ def _local_search_impl(
+         # file into one entry. A long file whose chunks each match the query
+         # weakly would then out-score a short, squarely relevant one by
+         # summing contributions that belong to different passages.
+-        top_k = max(1, min(int(top_k), 20))
++        # Size the page to the budget the caller will actually accept, not to
++        # a default nobody checked. See toolkit.top_k_for_budget: measured, at
++        # top_k=5 two of twelve real questions produced a page over WanDog's
++        # 8,000-char cap, and the cap then dropped whole results silently.
++        requested_top_k = max(1, min(int(top_k), 20))
++        budget = _result_budget()
++        top_k = toolkit.top_k_for_budget(budget=budget,
++                                         requested=requested_top_k)
+         fused: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+         for index in indexes:
+             for rank, result in enumerate(
+@@ -640,6 +700,12 @@ def _local_search_impl(
+             "total_results": len(merged),
+             "total_documents": sum(len(i.documents) for i in indexes),
+             "total_chunks": sum(len(i.chunks) for i in indexes),
++            # State the sizing rather than leaving it invisible: a page that
++            # was shortened is otherwise indistinguishable from a corpus that
++            # held nothing more, which is the same defect as a silent truncate.
++            "budget_chars": budget,
++            "top_k": top_k,
++            "top_k_requested": requested_top_k,
+             "status": "success"
+         })
+ 
+@@ -647,6 +713,309 @@ def _local_search_impl(
+         return json.dumps({"error": str(e), "query": query, "status": "error"})
+ 
+ 
 +# =============================================================================
 +# THE THREE READERS THAT ARE NOT RANKED RETRIEVAL
 +# =============================================================================
@@ -132,6 +206,73 @@ index 739c062..cca9724 100644
 +
 +Returns JSON: {file, section, start, end, chars, total_chars,
 +sections: [{title, chars}], text, next_start?, note?, status}"""
++
++
++DOCUMENT_COVERAGE_DESCRIPTION = """Which documents mention something, across files.
++
++This answers a question ranked retrieval cannot answer at any `top_k`. Ask
++`local_search` "which documents mention Bisection" and you get several chunks
++-- all from whichever file repeats the word most -- and no mention of the
++other file that has it. Measured on a 169-chunk corpus: four chunks from the
++deck, and the workbook (four mentions, a whole sheet named Bisection) never
++appeared. That is not a ranking weakness, it is the wrong shape of answer:
++`local_search` ranks passages, and a passage belongs to one file.
++
++`document_coverage` answers from an entity index written at ingest time, so the
++answer is a SET of documents with counts and locators, not a ranking.
++
++Args:
++- query: the entity to look up, e.g. "Bisection", "Fixed-Point Iteration"
++  (required). Exact name first, then a substring match.
++- depth: 0 for coverage only; 1 or more to also list what travels with it in
++  the same documents (sibling methods, the sheet that uses it). Max 3.
++- path: corpus directory (default: the session's corpus)
++- data_path: session working directory (set by the harness)
++
++Returns JSON: {query, matches: [{entity, kind, doc_count,
++documents: [{source, count, where: [{locator, count}]}]}], related?: [...],
++total_matches, status}"""
++
++
++def _graph_path(corpus: str) -> str:
++    return os.path.join(corpus, tables_mod.GRAPH_FILENAME if tables_mod
++                        else "graph.sqlite3")
++
++
++def _document_coverage_impl(query: str = "", depth: int = 0,
++                            path: str = "", data_path: str = "") -> str:
++    if err := _validate_required(query=query):
++        return err
++    if tables_mod is None:
++        return json.dumps({"error": "the tables module is not installed",
++                           "status": "error"})
++    try:
++        corpus = _corpus_dir_for(path, data_path)
++    except ValueError as exc:
++        return json.dumps({"error": str(exc), "status": "error"})
++    db_path = _graph_path(corpus)
++    if not os.path.exists(db_path):
++        return json.dumps({
++            "error": f"no entity graph in {corpus}",
++            "hint": ("graph.sqlite3 is written when documents are ingested; "
++                     "run index_documents on the corpus first"),
++            "status": "error"})
++    try:
++        result = tables_mod.coverage(db_path, query)
++        if depth and depth > 0:
++            result["related"] = tables_mod.related(
++                db_path, query, depth=depth).get("related") or []
++    except ValueError as exc:
++        return json.dumps({"error": str(exc), "query": query,
++                           "status": "error"})
++    except Exception as exc:  # noqa: BLE001 - a sqlite error is a sentence
++        return json.dumps({"error": f"{type(exc).__name__}: {exc}",
++                           "query": query, "status": "error"})
++    if not result.get("matches"):
++        result["note"] = ("no entity matched; local_search is still the right "
++                          "tool for a question about a passage")
++    result["status"] = "success"
++    return json.dumps(result, ensure_ascii=False, default=str)
 +
 +
 +def _run_sql_impl(query: str = "", path: str = "",
@@ -253,13 +394,13 @@ index 739c062..cca9724 100644
 +    except ValueError as exc:
 +        return json.dumps({"error": str(exc), "file": target,
 +                           "status": "error"})
-+    # Clamped, not honoured blindly. The bridge cuts every tool result at
-+    # WANDOG_MCP_MODEL_RESULT_CHARS on its way to the model, so a caller that
-+    # asked for more than the budget would get a page this tool believed it had
-+    # delivered in full and the model never saw the end of -- the exact silent
-+    # truncation this reader exists to prevent. The budget is the ceiling, and
-+    # a request above it is answered with a note rather than a lie.
-+    budget = _result_budget()
++    # Clamped, not honoured blindly. The bridge cuts this tool's result at the
++    # same ceiling on its way to the model, so a caller that asked for more
++    # would get a page this tool believed it had delivered in full and the
++    # model never saw the end of -- the exact silent truncation this reader
++    # exists to prevent. A request above the ceiling is answered with a note
++    # rather than a lie.
++    budget = _read_budget()
 +    asked = int(max_chars or 0)
 +    note = ""
 +    if asked > 0 and asked > budget:
@@ -278,7 +419,7 @@ index 739c062..cca9724 100644
  # Tool descriptions live here as constants because tools/mcp_server.py re-registers
  # the same two tools on the consolidated server the web UI talks to. Duplicated
  # prose drifts: the retrieval guidance below was added here and the copy over
-@@ -700,6 +962,50 @@ mode="context" to pull the relevant passages out of a specific file; reserve
+@@ -700,6 +1069,63 @@ mode="context" to pull the relevant passages out of a specific file; reserve
  
  # Register as MCP tools only when local search is not disabled
  if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
@@ -310,6 +451,19 @@ index 739c062..cca9724 100644
 +                                 kind=kind, data_path=data_path)
 +
 +    @mcp.tool(
++        title="Document Coverage",
++        description=DOCUMENT_COVERAGE_DESCRIPTION,
++    )
++    def document_coverage(
++        query: str = "",
++        depth: int = 0,
++        path: str = "",
++        data_path: str = "",
++    ) -> str:
++        return _document_coverage_impl(query=query, depth=depth, path=path,
++                                       data_path=data_path)
++
++    @mcp.tool(
 +        title="Read Document",
 +        description=READ_DOCUMENT_DESCRIPTION,
 +    )
@@ -329,12 +483,22 @@ index 739c062..cca9724 100644
      @mcp.tool(
          title="Index Local Documents",
          description=INDEX_DOCUMENTS_DESCRIPTION,
+@@ -783,7 +1209,8 @@ def run(
+     logger.info(f"Starting Local Search MCP Server at {host}:{port}{path}")
+     logger.info(f"Data path: {DATA_PATH}")
+     logger.info(f"Documents path: {DOCUMENTS_PATH}")
+-    logger.info("2 Core Tools: index_documents, local_search")
++    logger.info("5 Core Tools: index_documents, local_search, run_sql, "
++                "find_symbol, read_document")
+ 
+     quiet = 'verbose' not in options
+     if quiet:
 diff --git a/src/mcp/servers/tasks/local/search/tables.py b/src/mcp/servers/tasks/local/search/tables.py
 new file mode 100644
-index 0000000..a855c47
+index 0000000..e7bdb49
 --- /dev/null
 +++ b/src/mcp/servers/tasks/local/search/tables.py
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,532 @@
 +'''
 +# Copyright 2025 Rowel Atienza. All rights reserved.
 +#
@@ -747,26 +911,173 @@ index 0000000..a855c47
 +                       f"continues to {payload['total_chars']}. Call again "
 +                       f"with start={cut} for the rest, or name a section.")
 +    return payload
++
++
++# =============================================================================
++# DOCUMENT COVERAGE
++# =============================================================================
++
++GRAPH_FILENAME = "graph.sqlite3"
++
++
++def open_graph_readonly(db_path: str) -> sqlite3.Connection:
++    if not os.path.exists(db_path):
++        raise ValueError(
++            "no entity graph at {}; the corpus holds no indexed document"
++            .format(db_path))
++    uri = "file:{}?mode=ro".format(os.path.abspath(db_path))
++    conn = sqlite3.connect(uri, uri=True)
++    conn.row_factory = sqlite3.Row
++    try:
++        conn.execute("PRAGMA query_only=1")
++    except sqlite3.DatabaseError:
++        pass
++    return conn
++
++
++def coverage(db_path: str, query: str, limit: int = 50) -> Dict[str, Any]:
++    """Which DOCUMENTS mention ``query``, and where -- not which passage.
++
++    This is the question ranked retrieval cannot answer at any ``top_k``.
++    Measured on a 169-chunk corpus, ``local_search`` for "which documents
++    mention Bisection" returns four chunks from the deck and never names the
++    workbook, which holds four Bisection mentions and a Bisection sheet.
++    Ranking passages is bounded by whichever file repeats the word most.
++
++    Exact key first, then substring, so ``Bisection`` finds ``sheet Bisection``.
++    """
++    wanted = " ".join((query or "").split()).casefold()
++    if not wanted:
++        raise ValueError("empty query")
++    conn = open_graph_readonly(db_path)
++    try:
++        rows = conn.execute(
++            "SELECT entity_id, key, name, kind, doc_count FROM entities "
++            "WHERE key = ? OR key LIKE ? "
++            "ORDER BY (key = ?) DESC, doc_count DESC, name LIMIT ?",
++            (wanted, "%" + wanted + "%", wanted,
++             max(1, min(int(limit or 50), 200)))).fetchall()
++        out = []
++        for row in rows:
++            mentions = conn.execute(
++                "SELECT source, locator, SUM(count) AS n FROM mentions "
++                "WHERE entity_id=? GROUP BY source, locator "
++                "ORDER BY n DESC, source LIMIT 40",
++                (row["entity_id"],)).fetchall()
++            by_doc: Dict[str, Any] = {}
++            for m in mentions:
++                entry = by_doc.setdefault(m["source"], {
++                    "source": m["source"], "count": 0, "where": []})
++                entry["count"] += m["n"] or 0
++                if m["locator"]:
++                    entry["where"].append({"locator": m["locator"],
++                                           "count": m["n"] or 0})
++            out.append({
++                "entity": row["name"],
++                "kind": row["kind"],
++                "doc_count": row["doc_count"],
++                "documents": sorted(by_doc.values(),
++                                    key=lambda d: -d["count"]),
++            })
++        return {"query": query, "matches": out, "total_matches": len(out)}
++    finally:
++        conn.close()
++
++
++def related(db_path: str, query: str, depth: int = 1,
++            limit: int = 20) -> Dict[str, Any]:
++    """Entities that travel with ``query``, by a recursive CTE over edges."""
++    wanted = " ".join((query or "").split()).casefold()
++    if not wanted:
++        raise ValueError("empty query")
++    hops = max(1, min(int(depth or 1), 3))
++    conn = open_graph_readonly(db_path)
++    try:
++        row = conn.execute("SELECT entity_id, name FROM entities WHERE key=?",
++                           (wanted,)).fetchone()
++        if row is None:
++            row = conn.execute(
++                "SELECT entity_id, name FROM entities WHERE key LIKE ? LIMIT 1",
++                ("%" + wanted + "%",)).fetchone()
++        if row is None:
++            return {"query": query, "entity": "", "related": [],
++                    "total_related": 0}
++        sql = (
++            "WITH RECURSIVE walk(id, dist) AS ("
++            "  SELECT ?, 0"
++            "  UNION"
++            "  SELECT CASE WHEN e.src_id = walk.id THEN e.dst_id ELSE e.src_id END,"
++            "         walk.dist + 1"
++            "  FROM edges e JOIN walk ON e.src_id = walk.id OR e.dst_id = walk.id"
++            "  WHERE walk.dist < ?"
++            ") "
++            "SELECT x.entity_id, x.name, x.kind, x.doc_count, MIN(w.dist) AS dist,"
++            "       MAX(e.weight) AS weight "
++            "FROM walk w "
++            "JOIN entities x ON x.entity_id = w.id "
++            "LEFT JOIN edges e ON (e.src_id = ? AND e.dst_id = w.id) "
++            "                  OR (e.dst_id = ? AND e.src_id = w.id) "
++            "WHERE w.dist > 0 "
++            "GROUP BY x.entity_id ORDER BY dist, weight DESC, doc_count DESC "
++            "LIMIT ?")
++        rows = conn.execute(sql, (row["entity_id"], hops, row["entity_id"],
++                                  row["entity_id"],
++                                  max(1, min(int(limit or 20), 100)))).fetchall()
++        return {"query": query, "entity": row["name"],
++                "related": [{"entity": r["name"], "kind": r["kind"],
++                             "distance": r["dist"],
++                             "doc_count": r["doc_count"],
++                             "shared_documents": r["weight"]} for r in rows],
++                "total_related": len(rows)}
++    finally:
++        conn.close()
 diff --git a/src/mcp/servers/tasks/tools/mcp_server.py b/src/mcp/servers/tasks/tools/mcp_server.py
-index 191d968..c3871f6 100644
+index 191d968..b65eb89 100644
 --- a/src/mcp/servers/tasks/tools/mcp_server.py
 +++ b/src/mcp/servers/tasks/tools/mcp_server.py
-@@ -464,8 +464,14 @@ def search_document(
+@@ -18,8 +18,8 @@ Tools MCP Server - Consolidated Web Search + Bash/Document Operations + GitHub
+ Combines web search, content fetching, weather, bash commands, file I/O,
+ document search, and GitHub repository management into a single MCP server.
+ 
+-14 Core Tools:
+- 1. search          - Web/news search via Ollama web search API (DuckDuckGo fallback)
++17 Core Tools:
++ 1. search          - Web/news search via Tavily (DuckDuckGo fallback)
+  2. fetch_content   - Extract text, images, videos from URLs
+  3. get_weather     - Weather with auto location detection
+  4. bash            - Execute shell commands, up to 300s (longer work goes to serve)
+@@ -34,6 +34,13 @@ document search, and GitHub repository management into a single MCP server.
+ 12. github_repo     - Create, get, list, fork, or delete GitHub repositories
+ 13. index_documents - Ingest in-house documents (pdf/md/txt/csv/docx/xlsx) into the local search index
+ 14. local_search    - BM25/dense/hybrid retrieval over indexed in-house documents
++15. run_sql         - Read-only SQL over the corpus's spreadsheets, one table
++                      per (sheet, column band), written at ingest time
++16. find_symbol     - Ranked lookup of a Python definition by name
++17. read_document   - One document, whole, by section, or by offset range
++18. document_coverage - Which DOCUMENTS mention something, across files
++                      (a set, not a ranking -- the question local_search
++                      cannot answer at any top_k)
+ '''
+ 
+ import json
+@@ -464,8 +471,16 @@ def search_document(
  from src.mcp.servers.tasks.local.search.mcp_server import (
      INDEX_DOCUMENTS_DESCRIPTION,
      LOCAL_SEARCH_DESCRIPTION,
 +    RUN_SQL_DESCRIPTION,
 +    FIND_SYMBOL_DESCRIPTION,
 +    READ_DOCUMENT_DESCRIPTION,
++    DOCUMENT_COVERAGE_DESCRIPTION,
      index_documents as _index_documents,
      local_search as _local_search,
 +    run_sql as _run_sql,
 +    find_symbol as _find_symbol,
 +    read_document as _read_document,
++    document_coverage as _document_coverage,
  )
  
  if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
-@@ -488,6 +494,56 @@ if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
+@@ -488,6 +503,74 @@ if not os.environ.get('ONIT_DISABLE_LOCAL_SEARCH'):
              status_only=status_only, data_path=data_path,
          )
  
@@ -780,6 +1091,9 @@ index 191d968..c3871f6 100644
 +        limit: int = 200,
 +        data_path: str = "",
 +    ) -> str:
++        # The implementation lives beside local_search because the two must
++        # resolve the corpus the same way; this registration is a replica of
++        # its signature, not a second implementation.
 +        if err := _validate_required(query=query):
 +            return err
 +        return _run_sql(query=query, path=path, limit=limit,
@@ -819,6 +1133,21 @@ index 191d968..c3871f6 100644
 +        return _read_document(file=file, section=section, start=start,
 +                              end=end, max_chars=max_chars, path=path,
 +                              data_path=data_path)
++
++    @mcp.tool(
++        title="Document Coverage",
++        description=DOCUMENT_COVERAGE_DESCRIPTION,
++    )
++    def document_coverage(
++        query: str = "",
++        depth: int = 0,
++        path: str = "",
++        data_path: str = "",
++    ) -> str:
++        if err := _validate_required(query=query):
++            return err
++        return _document_coverage(query=query, depth=depth, path=path,
++                                  data_path=data_path)
 +
      @mcp.tool(
          title="Search Local Documents",
