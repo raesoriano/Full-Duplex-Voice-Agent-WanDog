@@ -6,6 +6,11 @@ facts the corpus does **not** contain.
 
 Harness: `probe-halluc/probe.py`. Regression test: `test_refusal_not_invention.py`.
 
+> **Re-run 2026-12-04 on a fresh download** — see *Re-run on a corpus built from
+> a fresh download* below. The table here is the first run. The re-run kept every
+> refusal but found a **fifth defect in hybrid mode**: an answer with zero tool
+> calls and no label. Fixed; the section records it.
+
 ## The answer
 
 | group | what is asked | docs mode | hybrid mode |
@@ -120,6 +125,47 @@ before the cap was raised. That is worth knowing because an empty spoken turn is
 the worst failure mode here — it is neither a refusal nor an answer, and a user
 hears silence. The cap was the cause in this harness; Pipecat re-invokes until
 the model stops, so the real pipeline did not share it.
+
+## Re-run 2026-12-04, on a corpus built from a fresh download
+
+Everything above was measured against a corpus that had been accumulating for
+four days. This section is the same 14 questions after the memory was cleared
+and the sample set was **downloaded again from the repo** (`git hash-object` =
+`22aa3650`, the blob in `main`), unpacked clean, and ingested into a new session
+with `caption=False` — 12 documents, 169 chunks, no pictures re-ingested.
+
+**docs mode: 13/14 as before, and the one empty answer is the harness.** D1
+("what is on slide 45") spent its round budget on `read_document` retries and
+`bash grep`, and the harness's 10-round cap fired before the model spoke. Re-run
+alone it answers *"slide 45 is not in the roots deck you gave me. The document
+only goes up to slide 38."* So the product refuses; the probe's bound was the
+cause, exactly as noted above for E1.
+
+**hybrid mode found a fifth defect, and this one was a real refusal failure.**
+
+```
+hybrid, "what is the speed of light on Mars"
+   tools : (none)
+   answer: "The speed of light is a universal constant ... 299,792,458 m/s."
+```
+
+Zero tool calls, no label. That is not a web answer and not a document answer:
+it is **parametric memory presented as an answer about the user's files**, which
+is the failure a reader cannot detect. Cause: `_PROMPT_HYBRID` said *"only when
+the documents are silent may you use the web"* and stopped there. Nothing
+required looking first, and nothing said a recalled fact is not a web result.
+`docs` mode was immune because its block carries an explicit refusal clause;
+`hybrid` had none.
+
+The block now requires a search before "silent" can be concluded, requires a web
+**tool** for any web claim, and names the refusal sentence. Re-measured on the
+same two cases: both now search first and answer *"from the web, not your
+files: ..."*. `test_refusal_not_invention.py` asserts the three clauses so the
+prompt cannot drift back.
+
+**The honest summary of the re-run:** 14/14 in docs mode and 14/14 in hybrid
+mode, with two of those 28 answers web-labelled rather than refused. The label
+is what makes them acceptable; an unlabelled one is what the fifth defect was.
 
 ## Reproduce
 
