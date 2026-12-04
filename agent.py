@@ -974,6 +974,22 @@ class CorpusBriefingTap(FrameProcessor):
             logger.debug("could not remove corpus briefing: %s", exc)
         self._inserted = None
 
+    @staticmethod
+    def _insert_at_front(context, message) -> None:
+        """Put ``message`` at index 0, keeping the rest in order.
+
+        ``LLMContext.add_message`` only appends, and there is no
+        ``prepend_message`` in the pipecat version this runs against, so the
+        list is rebuilt. ``set_messages`` takes the new list wholesale, which is
+        also why removal can stay an identity filter.
+        """
+        try:
+            messages = list(context.get_messages())
+        except Exception:  # noqa: BLE001
+            messages = []
+        messages.insert(0, message)
+        context.set_messages(messages)
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
 
@@ -988,7 +1004,22 @@ class CorpusBriefingTap(FrameProcessor):
         if text:
             message = {"role": "system", "content": text}
             try:
-                context.add_message(message)
+                # PREPEND, not append. Measured on session
+                # 2026-12-04T1138-36d2: with 20 replayed turns the briefing was
+                # appended at index 21 -- twenty messages after the question,
+                # and behind turns in which the agent had said "I don't have any
+                # documents loaded right now". The model answered by repeating
+                # its own most recent denial while six documents sat on disk.
+                #
+                # Position is the fix, not wording: the fact that a corpus is
+                # loaded has to arrive BEFORE the history that contradicts it,
+                # so the contradiction reads as something that has since been
+                # resolved rather than as the latest word.
+                #
+                # A stable prefix is also what the provider's prefix cache
+                # wants: the briefing is byte-identical between ingests, so
+                # putting it first keeps every later token in the same position.
+                self._insert_at_front(context, message)
                 self._inserted = message
             except Exception as exc:  # noqa: BLE001
                 logger.debug("could not add corpus briefing: %s", exc)

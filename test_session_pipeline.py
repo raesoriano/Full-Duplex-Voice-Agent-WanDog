@@ -84,6 +84,66 @@ def main():
           any(m.get("role") == "user" and m.get("content") == "how many branches"
               for m in msgs))
 
+    # ------------------------------------------------------------------
+    # The case that actually broke: a CONTINUED session, where the context
+    # already holds replayed turns. The test above passes with one message and
+    # could not catch the ordering bug -- the briefing was appended, so with
+    # history in front of it the model read twenty of its own denials first.
+    #
+    # Measured on session 2026-12-04T1138-36d2: briefing at index 21, behind
+    # "I don't have any documents loaded right now". The person reported it as
+    # "it does not recognise the zip, did you delete my files".
+    # ------------------------------------------------------------------
+    print("\n== a CONTINUED session puts the briefing first ==")
+
+    async def continued_turn():
+        tap = taps[0]
+        history = [
+            {"role": "user", "content": "what are the contents of me4.zip"},
+            {"role": "assistant",
+             "content": "I don't have any documents loaded right now."},
+            {"role": "user", "content": "did you delete my files?"},
+            {"role": "assistant",
+             "content": "I couldn't find a file named ME4.zip in your folder."},
+        ]
+        ctx = LLMContext(messages=history + [{"role": "user", "content": "try again"}])
+        await tap.process_frame(LLMContextFrame(context=ctx), None)
+        return ctx
+
+    ctx = asyncio.run(continued_turn())
+    msgs = ctx.get_messages()
+    check("the briefing is message 0", 
+          "This session's corpus" in str(msgs[0].get("content", "")),
+          str(msgs[0])[:100])
+    check("the question is still last",
+          msgs[-1].get("content") == "try again", str(msgs[-1])[:80])
+    check("history is preserved in order",
+          [m.get("role") for m in msgs[1:5]] == ["user", "assistant", "user", "assistant"],
+          [m.get("role") for m in msgs[1:5]])
+    check("still exactly one briefing",
+          sum(1 for m in msgs
+              if "This session's corpus" in str(m.get("content", ""))) == 1)
+
+    # A second turn must not stack briefings.
+    async def two_turns():
+        tap = taps[0]
+        ctx = LLMContext(messages=[{"role": "user", "content": "one"}])
+        await tap.process_frame(LLMContextFrame(context=ctx), None)
+        await tap.process_frame(LLMContextFrame(context=ctx), None)
+        return ctx
+
+    ctx2 = asyncio.run(two_turns())
+    check("a second turn leaves one briefing",
+          sum(1 for m in ctx2.get_messages()
+              if "This session's corpus" in str(m.get("content", ""))) == 1,
+          len(ctx2.get_messages()))
+
+    # The supersede paragraph is what tells the model its own history is stale.
+    if "tables.sqlite3" in str(msgs[0].get("content", "")):
+        text0 = str(msgs[0]["content"])
+        check("a continued briefing marks earlier turns out of date",
+              "OUT OF DATE" in text0 or "out of date" in text0, text0[:200])
+
     print("\n" + ("ALL PASS" if not FAIL else f"{len(FAIL)} FAILED: {FAIL}"))
     return 1 if FAIL else 0
 

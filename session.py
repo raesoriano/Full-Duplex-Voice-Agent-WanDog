@@ -395,7 +395,19 @@ def read_turns(sid: str, limit: int = REPLAY_TURNS) -> list:
         if text:
             turns.append({"role": "user" if ev["kind"] == "user_text"
                           else "assistant", "text": text})
-    return turns[-limit:] if limit else turns
+    turns = turns[-limit:] if limit else turns
+    # A window can land mid-exchange, so the slice may open on the bot's reply
+    # to a question that is no longer there. Observed on session
+    # 2026-12-04T1138-36d2: replay[0] was an assistant message, an answer
+    # ("I am sorry, but I don't have any documents loaded right now") with no
+    # question in front of it. Two problems with that. It is malformed for
+    # providers that require a conversation to open on a user turn, and it is
+    # misleading for the ones that tolerate it: the model sees an answer it
+    # gave, with no evidence of what prompted it, and the safest reading of an
+    # unmoored denial is that it is still true.
+    while turns and turns[0]["role"] == "assistant":
+        turns.pop(0)
+    return turns
 
 
 def replay_messages(sid: str, limit: int = REPLAY_TURNS) -> list:

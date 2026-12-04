@@ -38,10 +38,17 @@ what each one became:
 So a counting question had exactly one path — search the markdown, and have
 the model count. That is the failure you were hearing.
 
-> **Updated 2026-12-05:** Phase A is implemented. `tables.sqlite3` now holds
-> **32 tables from 5 of the 6 documents**, plus a 22-row `org_position` for the
-> org chart, which has no ruled table at all. `graph.sqlite3` is **unchanged** —
-> that is Phase B, still open. See §7.
+> **Updated 2026-12-05 — all six phases are implemented.** `tables.sqlite3` now
+> holds **32 tables from 5 of the 6 documents**, plus a 22-row `org_position`
+> for the org chart, which has no ruled table at all. `graph.sqlite3` was
+> rebuilt in Phase B (**3,303 identifiers**, 1,408 terms) after the 34.8 MB
+> turned out to be 96% holes. Phase D (scope disambiguation), E (routing + count
+> check) and F (tests from real numbers) are in as well.
+>
+> §7.6 records one thing the phases did **not** cover and which you hit live:
+> a continued session did not recognise its own files. The files were never
+> missing — the briefing that describes them was appended *after* twenty
+> replayed turns of the agent denying they existed. Fixed.
 
 ---
 
@@ -604,7 +611,86 @@ So the honest figure is **28 of 28**, with the four requiring
 rather than reporting a red test that says nothing about the code — the same
 class of defect the runner's own header complains about.
 
-### 7.6 What is left
+### 7.6 The session does not recognise its own files (2026-12-05, fixed)
+
+Reported as *"the session I just launched does not recognise the me4.zip, I
+needed to reupload it — did you delete the files you generated when testing?"*
+
+**Nothing was deleted.** Every artifact was on disk and readable at the moment
+of the report:
+
+| check | result |
+| --------------------------------------- | ---------------------------------- |
+| `work/uploads/me4.zip` | present, 788,542 bytes |
+| `unzip -t me4.zip` | *No errors detected* |
+| parsed markdown | 6 files |
+| `tables.sqlite3` | 38 tables, 3,768 rows, readable read-only |
+| `graph.sqlite3` | 3 tables, 27,407 rows, readable read-only |
+| `images/` | 22 PNGs |
+| `.current` | still points at `2026-12-04T1138-36d2` |
+
+The failure was **message order**, and it only appears on a *continued* session.
+
+#### The bug
+
+`CorpusBriefingTap` **appended** the briefing to the context. That is harmless
+on a one-message context, which is what the test used. With history replayed
+ahead of it, the briefing landed last:
+
+```
+[20] user   "what are the contents of me4.zip"
+[21] system "## This session's corpus / 6 document(s) are loaded..."   <-- appended
+```
+
+Twenty messages of the agent's own earlier denials sat *between* the question
+and the fact that contradicted them:
+
+- *"I don't have any documents loaded right now."*
+- *"I couldn't find a file named ME4.zip in your folder."*
+- *"I see the file in your folder, but I am having trouble opening it."*
+
+The model read its own most recent denial as the current state and repeated it.
+The person reasonably concluded the files had been deleted.
+
+The earlier denials are themselves explained: at 00:40 the agent ran
+`unzip -l ME4.zip` from `work/`, but the upload lives in `work/uploads/`, so
+`unzip` exited 9 and the agent reported the file missing — while it sat one
+directory down.
+
+#### The fix, in three parts
+
+| file | change | why |
+| ---------------- | -------------------------------------------- | --- |
+| `agent.py` `CorpusBriefingTap._insert_at_front` | **new.** Inserts the briefing at index 0 | the fact that a corpus is loaded must arrive *before* the history that contradicts it. A stable prefix also suits the provider's prefix cache. |
+| `corpus.py` `briefing()` | a *supersede* paragraph when `continued=True` | says the earlier "no documents loaded / file missing" turns are **out of date** and that the list below takes precedence. Says "may", not "does". |
+| `session.py` `read_turns()` | drops leading assistant turns from the replay window | the 20-turn slice opened on an *answer* with no question in front of it — malformed for strict providers, and an unmoored denial reads as still true. |
+
+#### What the test missed, and the test added
+
+`test_session_pipeline.py` passed throughout, because it drove the tap with a
+**one-message** context — no replay, so no ordering. Six assertions added:
+
+```
+PASS  the briefing is message 0
+PASS  the question is still last
+PASS  history is preserved in order
+PASS  still exactly one briefing
+PASS  a second turn leaves one briefing
+PASS  a continued briefing marks earlier turns out of date
+```
+
+#### One thing not fixed here
+
+The `.md` files and `.local_search/index.json` were rewritten at **01:32:14** by
+caption-repair while the 01:27 agent was still running; the agent kept
+answering from memory. The corpus *content* was unchanged (same 6 documents, 63
+blocks, 22 images, 3 headers repaired — identical to the 22:05 run), so this is
+not data loss. It is a concurrency question — a startup repair pass rewriting a
+corpus that a live turn may be reading — and it belongs to its own change.
+
+---
+
+### 7.7 What is left
 
 Nothing in the plan. These are the honest limits of the implementation:
 

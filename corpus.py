@@ -346,6 +346,27 @@ def briefing(m: Dict[str, Any], continued: bool = False) -> str:
             f"{len(docs)} document(s) are loaded and indexed. This session "
             "continued an earlier run, so a file uploaded then is still here "
             "-- do not tell the person it is missing without searching first.")
+        # The conversation above may contradict this paragraph, and it is
+        # usually the reason a person asks at all.
+        #
+        # Measured on session 2026-12-04T1138-36d2: the replayed twenty turns
+        # ended with the agent saying "I don't have any documents loaded right
+        # now", "I couldn't find a file named ME4.zip in your folder" and "I see
+        # the file in your folder, but I am having trouble opening it". Those
+        # were true when they were spoken and false by the time they were
+        # replayed. Without this paragraph the model reads its own last denial
+        # as the current state and repeats it -- which the person correctly
+        # reported as "it does not recognise the zip, did you delete my files".
+        #
+        # Says "may", not "does": most continued sessions have no such turn,
+        # and a briefing that asserts a contradiction that is not there is a
+        # briefing the model learns to ignore.
+        lines.append(
+            "Some of the earlier turns above may say no documents were loaded "
+            "or that a file was missing. Those statements are OUT OF DATE. The "
+            "documents listed below are what is loaded NOW, and they take "
+            "precedence over anything said earlier in the conversation. Do not "
+            "repeat an earlier denial without searching first.")
     else:
         lines.append(f"{len(docs)} document(s) are loaded and indexed.")
 
