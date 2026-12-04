@@ -449,8 +449,34 @@ def _clean(text: str) -> str:
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    text = re.sub(r"[ \t]{2,}", " ", text)
+    # SPACES only. A tab is a field delimiter in this corpus -- every table row
+    # is tab-joined -- and this rule used to match `[ \t]{2,}`, so two adjacent
+    # empty cells (`\t\t`) collapsed into one space and the field disappeared.
+    #
+    # Measured on me4.zip: the Inventory header survived at 35 fields while the
+    # rows carried 20 or 21, and a row read `unit_cost 30.5 38` -- shelf
+    # quantity glued into unit cost. 1,930 of 1,930 tabbed lines were shifted.
+    # A silent wrong-column read that LOOKS like data is worse than a missing
+    # row, and it disagreed with run_sql on the same file, which reads cells
+    # directly and was correct.
+    #
+    # A tab inside a cell value would still fake a column, so the join sites
+    # strip tabs from each cell (see _cell).
+    text = re.sub(r" {2,}", " ", text)
     return text.strip()
+
+
+def _cell(value) -> str:
+    """One cell, as text that cannot fake a column.
+
+    Rows are tab-joined, so a tab inside a value is indistinguishable from a
+    field boundary -- a product name with a tab in it would shift every cell
+    after it. The tab is replaced, not dropped, so the two words stay separate
+    words rather than fusing into one.
+    """
+    if value is None:
+        return ""
+    return str(value).replace("\t", " ").replace("\n", " ").strip()
 
 
 def _extract_pdf(doc: Document, path: str, want_images: bool) -> None:
@@ -511,7 +537,7 @@ def _extract_pdf(doc: Document, path: str, want_images: bool) -> None:
                         except Exception:
                             continue
                         body = "\n".join(
-                            "\t".join("" if c is None else str(c).strip() for c in row)
+                            "\t".join(_cell(c) for c in row)
                             for row in rows if any(row))
                         body = _clean(body)
                         if body:
@@ -739,7 +765,7 @@ def _extract_docx(doc: Document, path: str, want_images: bool) -> None:
     for idx, table in enumerate(document.tables, 1):
         rows = []
         for row in table.rows:
-            cells = [cell.text.strip() for cell in row.cells]
+            cells = [_cell(cell.text) for cell in row.cells]
             if any(cells):
                 rows.append("\t".join(cells))
         if rows:
@@ -881,7 +907,7 @@ def _pptx_tables(root, ns):
         for tr in tbl.iter(ns["a"] + "tr"):
             cells = []
             for tc in tr.iter(ns["a"] + "tc"):
-                cells.append("".join(t.text or "" for t in tc.iter(ns["a"] + "t")).strip())
+                cells.append(_cell("".join(t.text or "" for t in tc.iter(ns["a"] + "t"))))
             if any(cells):
                 out.append("\t".join(cells))
     return out
@@ -1262,8 +1288,246 @@ def _grid_rows(sheet) -> list:
     for row_num, row in enumerate(sheet.iter_rows(values_only=True), 1):
         if row_num > MAX_SHEET_ROWS:
             break
-        rows.append(["" if c is None else c for c in row])
+        # ``None`` is kept as ``None``, not turned into ``""``. The two mean
+        # different things to SQL: a NULL column sums to NULL and fails every
+        # comparison visibly, while an empty-string column sums to 0.0 and
+        # returns zero rows with ``status: "success"``. See sheetgrid._value.
+        rows.append(list(row))
     return rows
+
+
+# A column is reported as unevaluated only when EVERY data cell in it is blank
+# but the formula view says the cells hold formulas. One blank cell in a mostly
+# populated column is an ordinary gap and not worth a sentence.
+UNEVALUATED_MAX_COLUMNS = 40
+
+
+def _unevaluated_columns(path: str, doc) -> list:
+    """Columns whose formula has no cached value, per sheet.
+
+    ``openpyxl`` in ``data_only=True`` mode does not evaluate anything: it reads
+    the cached result the spreadsheet program last wrote into the cell. A
+    workbook produced by a script -- or exported by a tool that did not
+    recalculate -- carries the formula with an EMPTY value element, so every
+    such cell reads as ``None``.
+
+    That is indistinguishable from a genuinely empty cell unless the formula
+    view is consulted, which is why this reads the file a second time with
+    ``data_only=False``. It is cheap (no values, read-only) and it is the only
+    way to tell "no data here" from "the answer was never stored".
+
+    Returns ``[{sheet, column, header, formulas, rows}]``, empty when every
+    formula in the workbook has a cached value.
+    """
+    try:
+        import openpyxl
+    except Exception:
+        return []
+    grids = {g.get("sheet"): g.get("rows") or []
+             for g in (doc.meta.get("grids") or [])}
+    if not grids:
+        return []
+
+    out = []
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=False)
+    except Exception as exc:  # noqa: BLE001 - never fail an ingest over this
+        doc.refusals.append(
+            f"could not re-read the workbook to check formula results "
+            f"({type(exc).__name__}: {exc})")
+        return []
+    try:
+        for sheet in wb.worksheets:
+            rows = grids.get(sheet.title)
+            if not rows:
+                continue
+            try:
+                sheet.reset_dimensions()
+            except Exception:
+                pass
+            # Formula count per column letter, and the first row each appears
+            # on. That row is what separates the header (a label) from the data
+            # (which is empty), so the column's name can be read from above it.
+            per_col = {}
+            first_at = {}
+            for row in sheet.iter_rows(max_row=MAX_SHEET_ROWS):
+                for cell in row:
+                    value = getattr(cell, "value", None)
+                    if not isinstance(value, str) or not value.startswith("="):
+                        continue
+                    key = cell.column_letter
+                    per_col[key] = per_col.get(key, 0) + 1
+                    first_at.setdefault(key, cell.row)
+            for letter, count in sorted(per_col.items()):
+                index = _column_index(letter)
+                if index is None:
+                    continue
+                first_row = first_at.get(letter, 1)
+                # Only the rows BELOW the first formula count as data. The
+                # header sits above it and holds a label, so including it made
+                # every column look populated and the whole check found nothing.
+                body = rows[first_row:]
+                if not _column_is_blank(body, index):
+                    continue
+                out.append({
+                    "sheet": sheet.title,
+                    "column": letter,
+                    "header": _column_header(rows, index, first_row),
+                    "formulas": count,
+                    "rows": len(body),
+                })
+                if len(out) >= UNEVALUATED_MAX_COLUMNS:
+                    return out
+    finally:
+        wb.close()
+    return out
+
+
+def _column_index(letter: str) -> Optional[int]:
+    """``"AH"`` -> 33 (0-based). ``None`` for anything that is not a letter run."""
+    if not letter or not letter.isalpha():
+        return None
+    index = 0
+    for char in letter.upper():
+        index = index * 26 + (ord(char) - ord("A") + 1)
+    return index - 1
+
+
+def _column_is_blank(rows: list, index: int) -> bool:
+    """True when no data cell in this column holds a value."""
+    seen = False
+    for row in rows:
+        if index >= len(row):
+            continue
+        cell = row[index]
+        if cell is None or (isinstance(cell, str) and not cell.strip()):
+            continue
+        seen = True
+        break
+    return not seen
+
+
+def _column_header(rows: list, index: int, formula_row: int) -> str:
+    """The header text above this column's first formula, if there is one.
+
+    The header is what makes the sentence usable: "column J" costs the model a
+    SELECT * round trip, "column J (total_qty)" does not.
+    """
+    for back in range(max(0, formula_row - 1), -1, -1):
+        if back >= len(rows):
+            continue
+        row = rows[back]
+        if index >= len(row):
+            continue
+        cell = row[index]
+        if cell is None:
+            continue
+        text = str(cell).strip()
+        if text:
+            return text
+    return ""
+
+
+def _unevaluated_notes(columns: list) -> list:
+    """The sentences written into the corpus file, grouped by sheet."""
+    by_sheet = {}
+    for entry in columns:
+        by_sheet.setdefault(entry["sheet"], []).append(entry)
+    notes = []
+    for sheet, entries in by_sheet.items():
+        names = []
+        for entry in entries:
+            label = entry["header"] or entry["column"]
+            names.append(f"{entry['column']} ({label})")
+        notes.append(
+            f"sheet {sheet}: {len(entries)} column(s) hold formulas with no "
+            f"stored result -- {', '.join(names)}. Their cells are EMPTY, not "
+            f"zero: a SUM or a comparison over them returns nothing, so do not "
+            f"report 0 and do not report the column as having no data. Say the "
+            f"value was not calculated in this file.")
+    return notes
+
+
+# A date column that names a delivery the workbook calls received, but which
+# has not happened yet, is a data error the agent must not paper over. The ME4
+# workbook has two: PO-5105 and PO-5120 carry actual_delivery 2026-12-06 and the
+# status "Received", two days after the report date. Summing received cost
+# including them gives 278,154.60; excluding them gives 273,342.60, and neither
+# the workbook nor the agent said which it had done.
+FUTURE_DATE_COLUMNS = ("actual_delivery", "delivery_date", "received_date",
+                       "date_received", "ship_date")
+
+
+def _normalised_label(text) -> str:
+    """A header cell as a comparable key: lower case, spaces and dots as '_'."""
+    return "_".join(str(text or "").strip().lower().replace(".", " ")
+                    .split())
+
+
+def _future_dated_note(path: str, doc) -> Optional[str]:
+    """One sentence when a workbook claims a future event already happened.
+
+    Reads the grids the table writer already holds, so it costs no second parse
+    of the file. Returns None when there is nothing to say, which is the usual
+    case: this fires only on a real inconsistency.
+
+    The report date is the workbook's own "Report Date" cell when it has one,
+    because a workbook may be generated ahead of the machine's clock; the
+    machine's date is the fallback.
+    """
+    grids = doc.meta.get("grids") or []
+    if not grids:
+        return None
+    today = _report_date(grids) or time.strftime("%Y-%m-%d")
+    hits = []
+    for grid in grids:
+        rows = grid.get("rows") or []
+        if len(rows) < 2:
+            continue
+        header = None
+        for index, row in enumerate(rows[:10]):
+            cells = [_normalised_label(c) for c in row]
+            if any(cell in FUTURE_DATE_COLUMNS for cell in cells):
+                header = (index, cells)
+                break
+        if header is None:
+            continue
+        index, cells = header
+        columns = [i for i, cell in enumerate(cells)
+                   if cell in FUTURE_DATE_COLUMNS]
+        future = 0
+        for row in rows[index + 1:]:
+            for col in columns:
+                if col >= len(row):
+                    continue
+                text = str(row[col] or "").strip()
+                if len(text) >= 10 and text[:10] > today:
+                    future += 1
+                    break
+        if future:
+            hits.append((grid.get("sheet") or "?", future, today))
+    if not hits:
+        return None
+    parts = [f"sheet {sheet}: {count} row(s) dated after {when}"
+             for sheet, count, when in hits]
+    return ("future-dated rows: " + "; ".join(parts) +
+            ". A date after the report date cannot be a completed delivery or "
+            "a count that has happened yet. If a total depends on these rows, "
+            "say which rows you included -- the answer differs depending on it.")
+
+
+def _report_date(grids: list) -> str:
+    """The workbook's own "Report Date" value, as YYYY-MM-DD, or ''."""
+    for grid in grids:
+        for row in (grid.get("rows") or [])[:30]:
+            for index, cell in enumerate(row[:-1]):
+                label = str(cell or "").strip().lower()
+                if label in ("report date", "as of", "as of date"):
+                    value = row[index + 1]
+                    text = str(value or "").strip()
+                    if len(text) >= 10 and text[:4].isdigit():
+                        return text[:10]
+    return ""
 
 
 def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
@@ -1307,7 +1571,7 @@ def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
                 if row_num > MAX_SHEET_ROWS:
                     capped = True
                     break
-                cells = ["" if c is None else str(c).strip() for c in row]
+                cells = [_cell(c) for c in row]
                 if any(cells):
                     numbered.append((row_num, "\t".join(cells)))
             if capped:
@@ -1372,6 +1636,26 @@ def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
             else:
                 doc.refusals.append(f"sheet {title}: no non-empty cells")
 
+    # A sheet that produced blocks can still be mostly unevaluated formulas, and
+    # that is the case this check missed.
+    #
+    # The check above is scoped to sheets that produced ZERO blocks. The ME4
+    # workbook's Inventory sheet produces plenty of blocks -- only the cells
+    # are blank -- so it never fired, and the 9 computed columns (total_qty,
+    # stock_value_php, margin_pct, days_to_expiry, stock_status, ...) were
+    # stored as SQL NULL with nothing anywhere saying why. Measured: SUM of
+    # total_qty was NULL against a truth of 77,609, and the agent answered
+    # "the inventory data is currently empty" about a 1,555-row table.
+    #
+    # So: widen it to every sheet, and report per COLUMN, naming the header so
+    # the sentence is usable without a lookup.
+    doc.meta["unevaluated"] = _unevaluated_columns(path, doc)
+    for note in _unevaluated_notes(doc.meta["unevaluated"]):
+        doc.refusals.append(note)
+    future = _future_dated_note(path, doc)
+    if future:
+        doc.refusals.append(future)
+
 
 def _extract_xls(doc: Document, path: str, _want_images: bool) -> None:
     """Legacy .xls via xlrd -- 100 KB against LibreOffice's 277 MB.
@@ -1391,7 +1675,7 @@ def _extract_xls(doc: Document, path: str, _want_images: bool) -> None:
             if r >= MAX_SHEET_ROWS:
                 capped = True
                 break
-            cells = [str(sheet.cell_value(r, c)).strip() for c in range(sheet.ncols)]
+            cells = [_cell(sheet.cell_value(r, c)) for c in range(sheet.ncols)]
             if any(cells):
                 numbered.append((r + 1, "\t".join(cells)))
         if capped:
@@ -1439,7 +1723,7 @@ def _extract_csv(doc: Document, path: str, _want_images: bool) -> None:
             capped = True
             break
         if any(c.strip() for c in row):
-            rows.append("\t".join(c.strip() for c in row))
+            rows.append("\t".join(_cell(c) for c in row))
     if rows:
         if capped:
             doc.refusals.append(f"stopped at {MAX_SHEET_ROWS} rows")
@@ -2466,6 +2750,32 @@ def _is_our_corpus_file(path: str) -> bool:
     return any(line.startswith("Source: ") for line in lines[1:5])
 
 
+def _display_source(doc) -> str:
+    """The path to print in the corpus header: readable, and still resolvable.
+
+    An archive member's ``source_path`` is the temp directory it was unpacked
+    into -- ``/home/<user>/sandbox/tmp/wandog_unpack_7tbziuku/me4/report.pdf``
+    -- and that directory is deleted before the corpus is written. Measured on
+    me4.zip: all 6 markdown headers carried a path that no longer existed, and
+    in hybrid mode the model called ``bash`` to go looking for it. A citation
+    that cannot be followed is worse than no citation, because it looks
+    authoritative.
+
+    So an archive member is named by what a person can act on: the member's
+    name, inside the archive they uploaded. The absolute path is not lost --
+    it stays on the Document, and the ``Archive:`` line still names the zip.
+    """
+    archive = doc.meta.get("archive") or ""
+    if archive:
+        return f"{doc.name} (from {archive})"
+    path = str(doc.source_path or "")
+    if not path:
+        return doc.name or ""
+    # A plain upload keeps its real path: it is inside the session, it exists,
+    # and a person can open it.
+    return path
+
+
 def write_text_corpus(docs: Iterable[Document], dest_dir: str,
                       on_event: Optional[Callable] = None,
                       prune_stale: bool = True) -> list:
@@ -2497,7 +2807,7 @@ def write_text_corpus(docs: Iterable[Document], dest_dir: str,
         lines = [
             f"# {doc.name}",
             "",
-            f"Source: {doc.source_path}",
+            f"Source: {_display_source(doc)}",
             f"Type: {doc.kind}",
             # The document's own id, so "which document is this file?" is a
             # fact on disk. The prune used to answer it from the filename stem,
@@ -2618,7 +2928,15 @@ def _corpus_source_names(dest_dir: str) -> set:
             continue
         for line in head.splitlines()[1:5]:
             if line.startswith("Source: "):
-                names.add(os.path.basename(line[len("Source: "):].strip()))
+                # The header names an archive member as "report.pdf (from
+                # me4.zip)", because the temp path it was unpacked to is gone by
+                # the time anyone reads the corpus. The catalog keys tables by
+                # the bare file name, so the suffix is stripped here -- without
+                # this, every archive member looked like a source the corpus no
+                # longer held, and its tables were dropped on the next upload.
+                text = line[len("Source: "):].strip()
+                text = text.split(" (from ")[0].strip()
+                names.add(os.path.basename(text))
                 break
     return names
 
@@ -2718,6 +3036,32 @@ def write_graph_corpus(docs: Iterable, dest_dir: str) -> dict:
 # ---------------------------------------------------------------------------
 # The bulk entry point: a folder, a zip, or one file
 # ---------------------------------------------------------------------------
+def _note_upload_in_session(path: Path) -> None:
+    """Record this upload in the live session's ``meta.json`` and notes.
+
+    Why here, in ``ingest_dir``, and not in the worker that calls it: the worker
+    was the only caller that recorded anything, so the ``--ingest-dir`` path and
+    every direct ``ingest.ingest_dir`` call left nothing behind. Measured: four
+    successful ingests of me4.zip and ``meta.json`` still read ``"uploads": []``,
+    so a resumed session could not say what it had been given. The thing that
+    ingests is the thing that should record.
+
+    Best effort, and silent by design: a session-less run (the tests, a CI
+    runner) has nothing to record to, and a record that cannot be written must
+    never fail an ingest that already succeeded.
+    """
+    try:
+        sid = getattr(config, "SESSION_ID", "") or ""
+        if not sid:
+            return
+        import session as session_mod
+        name = path.name
+        size = path.stat().st_size if path.is_file() else 0
+        session_mod.note_upload(sid, name, size)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("could not note upload %s: %s", path, exc)
+
+
 def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
                caption: bool = True,
                on_event: Optional[Callable] = None,
@@ -2806,6 +3150,8 @@ def ingest_dir(path: str, *, corpus_dir: str, jail_dir: Optional[str] = None,
     # no blocks is not in the corpus, so it must not put entities in the graph
     # either -- write_graph_corpus removes a source the corpus no longer holds.
     graph = write_graph_corpus([d for d in docs if d.blocks], corpus_dir)
+    # What this session was given, recorded where a resumed session will look.
+    _note_upload_in_session(src)
 
     return {
         "source": str(src),

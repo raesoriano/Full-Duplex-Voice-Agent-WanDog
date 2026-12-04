@@ -389,6 +389,14 @@ def document_entities(doc) -> Dict[str, Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Writing
 # ---------------------------------------------------------------------------
+# How many distinct blocks must relate two entities before the edge is kept.
+# 1 keeps every co-occurrence; 2 keeps the pairings that recur.
+EDGE_MIN_WEIGHT = 2
+# How many edges each entity keeps, in each direction. A name that appears on
+# every page touches every other name, and the tail of those pairings is noise.
+EDGE_TOP_K = 25
+
+
 def write_graph(docs: Iterable, db_path: str,
                 live_sources: Optional[Iterable] = None,
                 rebuild: bool = False) -> Dict[str, Any]:
@@ -473,17 +481,49 @@ def write_graph(docs: Iterable, db_path: str,
             "  SELECT COUNT(DISTINCT source) FROM mentions "
             "  WHERE mentions.entity_id = entities.entity_id)")
 
-        # Edges: two entities that appear in the same document are related, and
-        # the weight is how many documents say so. Co-occurrence per document,
-        # not per chunk: a chunk is a passage and two passages of one file are
-        # already known to be in one file.
+        # Edges: two entities that appear in the same BLOCK are related.
+        #
+        # Per document was the first rule, and at this corpus size it is not an
+        # index -- it is a complete graph. Measured on me4.zip: 1,423 entities
+        # and 883,420 edges, which is 87% of every possible pair, so "what
+        # travels with X" returned almost everything and ranked nothing. A
+        # relationship that holds between every pair is not a relationship.
+        #
+        # Per block (one locator: a page, a slide, a sheet band) is the unit
+        # where two names actually appear together. The weight is how many
+        # distinct blocks say so, so a pairing that shows up across a workbook
+        # outranks one that happens once, and EDGE_MIN_WEIGHT drops the rest.
+        #
+        # Top-K per entity caps the other direction: a name that appears on
+        # every page still touches every other name, and the tail of those
+        # pairings is noise. Keeping each entity's strongest EDGE_TOP_K edges
+        # makes the graph rankable at any corpus size.
         conn.execute("DELETE FROM edges")
         conn.execute(
             "INSERT OR REPLACE INTO edges(src_id, dst_id, weight) "
-            "SELECT a.entity_id, b.entity_id, COUNT(DISTINCT a.source) "
+            "SELECT a.entity_id, b.entity_id, COUNT(DISTINCT a.source || '|' || a.locator) "
             "FROM mentions a JOIN mentions b "
-            "  ON a.source = b.source AND a.entity_id < b.entity_id "
-            "GROUP BY a.entity_id, b.entity_id")
+            "  ON a.source = b.source AND a.locator = b.locator "
+            " AND a.entity_id < b.entity_id "
+            "GROUP BY a.entity_id, b.entity_id "
+            "HAVING COUNT(DISTINCT a.source || '|' || a.locator) >= ?",
+            (EDGE_MIN_WEIGHT,))
+        # Keep each entity's strongest edges only. Done in SQL so the whole
+        # table is never in Python memory: 883k rows was 38 MB on disk.
+        conn.execute(
+            "DELETE FROM edges WHERE rowid NOT IN ("
+            "  SELECT rowid FROM ("
+            "    SELECT rowid, ROW_NUMBER() OVER ("
+            "      PARTITION BY src_id ORDER BY weight DESC, dst_id) AS rn"
+            "    FROM edges) WHERE rn <= ?)",
+            (EDGE_TOP_K,))
+        conn.execute(
+            "DELETE FROM edges WHERE rowid NOT IN ("
+            "  SELECT rowid FROM ("
+            "    SELECT rowid, ROW_NUMBER() OVER ("
+            "      PARTITION BY dst_id ORDER BY weight DESC, src_id) AS rn"
+            "    FROM edges) WHERE rn <= ?)",
+            (EDGE_TOP_K,))
         conn.commit()
 
         (entity_count,) = conn.execute("SELECT COUNT(*) FROM entities").fetchone()

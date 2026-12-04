@@ -179,12 +179,21 @@ def _used_bounds(rows: Sequence[Sequence[Any]]) -> Tuple[int, int]:
     return first, last
 
 
-def header_row_index(rows: Sequence[Sequence[Any]]) -> int:
+def header_row_index(rows: Sequence[Sequence]) -> int:
     """0-based index of the row that most looks like a header, or -1.
 
     Scored by non-empty short cells, then by the number of cells directly
     below it that are filled -- a header sits on data. A parameter row
     (``a 1 c_old 999``) scores low because half its cells are numbers.
+
+    A header must also TOUCH its data: the row below it must be non-empty. That
+    rule is what separates a header from the title above it, and without it a
+    title wins. Measured on the sample workbook's Fixed-Point Iteration sheet,
+    row 1 is ``x^2 + ln(x+2) = 5 ... exit_crit ...`` -- nine labels across a
+    19-column band, with the four parameter rows beneath it -- while the real
+    header ``A  B=f(A)  C=f'(A)  X=A-B/C`` sits on row 6 directly above 92 rows
+    of iteration data. The title scored 13 and the header 10, so the title won,
+    and the sheet's parameter block was cut off as its own table.
     """
     best, best_score = -1, 0
     limit = min(len(rows), HEADER_SCAN_ROWS)
@@ -199,10 +208,19 @@ def header_row_index(rows: Sequence[Sequence[Any]]) -> int:
         filled = [c for c in cells if c]
         if len(labels) < len(filled) * 0.7:
             continue
-        below = 0
-        if index + 1 < len(rows):
-            below = sum(1 for c in rows[index + 1] if _text(c))
-        score = len(labels) + min(below, 20)
+        # A header sits ON its data, with no blank row between.
+        if index + 1 >= len(rows):
+            continue
+        below = sum(1 for c in rows[index + 1] if _text(c))
+        if below == 0:
+            continue
+        # Labels weigh more than the row beneath, because a title row carries
+        # many labels and a few parameter values under it while a real header
+        # carries fewer labels and a whole table. Measured on the sample
+        # workbook's Fixed-Point Iteration sheet: the title scored 9+6=15 and
+        # the header 5+20=25, so the title won and the parameter block was cut
+        # off as its own table. Weighting labels 3x puts the header ahead.
+        score = 3 * len(labels) + min(below, 20)
         if score > best_score:
             best, best_score = index, score
     return best
@@ -273,49 +291,263 @@ def _trim_trailing_blank(cells: List[Any]) -> List[Any]:
     return cells
 
 
+# A sheet may hold several tables STACKED vertically, separated by blank rows,
+# and each with its own header. Without this the first header found is applied
+# to every row below it, which is how the ME4 workbook's Sales Analysis became
+# one table with a date in the `rank` column.
+#
+# Measured on that sheet: the category rollup header sits on row 4, the Top 20
+# SKUs header on row 22 and the daily trend header on row 45. One table meant
+# rows 23-42 stored a rank and nothing else, and rows 46-75 stored a date under
+# `rank`. The category rollup the sheet is NAMED for never became a table.
+#
+# One blank row is the separator, and it is also ordinary formatting inside one
+# table, so the blank row alone cannot decide. See ``_row_bands`` for what does.
+BAND_ROW_GAP = 1
+# Ceiling on stacked tables per column band, for the same reason MAX_BANDS
+# exists: a ragged layout must not become a hundred tables.
+MAX_ROW_BANDS = 12
+# How many data rows a stacked table must have below its own header. Four rows
+# of parameters (x_0, tol, max_iter, exit_crit) are not a table; a real one has
+# at least this many.
+MIN_STACKED_ROWS = 5
+
+
+def _band_cells(row: Sequence, col_start: int, col_end: int) -> List[str]:
+    """One row's cells inside a column band, padded to the band's width.
+
+    Padded because openpyxl gives a row only as many cells as it has values: a
+    title in column A arrives as a ONE-cell list, and indexing column 3 on it
+    raises ``IndexError``. Every band function here goes through this, so a
+    ragged row cannot be mistaken for a narrow one.
+    """
+    out = []
+    for col in range(col_start, col_end):
+        out.append(_text(row[col]) if col < len(row) else "")
+    return out
+
+
+def _row_labels(row: Sequence, col_start: int, col_end: int) -> Tuple[int, int]:
+    """(labels, numbers) in one row inside a band. A label is not a number."""
+    labels = 0
+    numbers = 0
+    for text in _band_cells(row, col_start, col_end):
+        if not text:
+            continue
+        if parse_number(text) is None:
+            labels += 1
+        else:
+            numbers += 1
+    return labels, numbers
+
+
+def _numeric_under_labels(rows: Sequence[Sequence], start: int, end: int,
+                          col_start: int, col_end: int) -> int:
+    """How many rows below the header hold a NUMBER in a column it labels.
+
+    This is what tells a table apart from a parameter block, and it is the only
+    signal that survives this corpus.
+
+    A table's header labels the columns its numbers live in: ``Rank`` over
+    ``1, 2, 3``, ``Units Sold (30d)`` over ``1120, 1219``, ``Unit Price (PHP)``
+    over ``45.43``. A parameter block labels the columns its LABELS live in:
+    ``x_0`` over ``3``, ``tol`` over ``0.001`` -- the number sits in an
+    unlabelled column beside the label.
+
+    Alignment of labels to filled columns was tried and failed, because the ME4
+    workbook's computed columns hold no cached values: a real table's cells are
+    empty by definition, so 5 of 6 labelled columns look unfilled and the test
+    calls a real table a title.
+    """
+    region = rows[start:end]
+    header = header_row_index(region)
+    if header < 0:
+        return 0
+    head = region[header]
+    labelled = {col for col in range(col_start, col_end)
+                if col < len(head) and _text(head[col])}
+    if not labelled:
+        return 0
+    count = 0
+    for row in region[header + 1:]:
+        for col in labelled:
+            if col >= len(row):
+                continue
+            if parse_number(_text(row[col])) is not None:
+                count += 1
+                break
+    return count
+
+
+def _has_own_header(rows: Sequence, start: int, col_start: int,
+                    col_end: int) -> bool:
+    """True when the block beginning at row ``start`` is a table of its own.
+
+    This decides a stacked-table cut. It asks two things of the block BELOW the
+    gap, because asking about the block above cannot work: a worked example's
+    parameter block has a title in column A plus a stray ``exit_crit`` in column
+    F, so every "does this look like a table" test applied above a blank row
+    says yes, and the parameter block was cut off as its own table.
+
+      * a header row, found by ``header_row_index``, opening the block or
+        sitting under one title row;
+      * at least ``MIN_STACKED_ROWS`` rows that hold a NUMBER in a column the
+        header labels (``_numeric_under_labels``).
+
+    The second condition is what separates a table from a parameter block.
+    Measured: Fixed-Point Iteration's parameter rows score 0 -- ``x_0`` is a
+    label over a number in the NEXT column -- while its table scores 92.
+    Sales Analysis's category rollup scores 1 and its two lower tables score 20
+    and 30, so the rollup is refused by a threshold of 5 even though it is a
+    real table: the rollup's numbers are all in unevaluated formula columns.
+    That is the right refusal. The rollup is answerable from the Inventory
+    table, and a 15-row table whose only number is a TOTAL is not worth the
+    risk of splitting a parameter block in half.
+    """
+    block = rows[start:]
+    if len(block) < MIN_STACKED_ROWS + 1:
+        return False
+    header = header_row_index(block)
+    if header < 0 or header > 2:
+        return False
+    return _numeric_under_labels(block, 0, len(block),
+                                 col_start, col_end) >= MIN_STACKED_ROWS
+
+
+def _region_has_data(rows: Sequence[Sequence], start: int, end: int,
+                     col_start: int, col_end: int) -> bool:
+    """True when rows[start:end] are a table, not a setup region.
+
+    The same numeric test as ``_has_own_header``, applied to the block ABOVE a
+    candidate cut. Both sides of a cut have to be tables, or the cut is not a
+    boundary between two tables -- it is the gap between a parameter block and
+    the table it belongs to.
+
+    Measured on the sample workbook's Fixed-Point Iteration sheet: the parameter
+    block scores 0 rows with a number under a header label (``x_0`` is a label
+    over a number in the NEXT column) while the table below scores 92. Requiring
+    the block above to score too refuses that cut and keeps the parameter rows
+    with their table. On the ME4 workbook's Sales Analysis the three blocks
+    score 1, 20 and 30, so the two lower cuts are taken and the sheet becomes
+    the three tables it actually holds.
+    """
+    if end - start < 2:
+        return False
+    if header_row_index(rows[start:end]) < 0:
+        return False
+    return _numeric_under_labels(rows, start, end,
+                                 col_start, col_end) >= MIN_STACKED_ROWS
+
+
+def _row_bands(rows: Sequence[Sequence], start: int, end: int) -> List[Tuple[int, int]]:
+    """Split one column band into vertically stacked tables. 0-based, half-open.
+
+    A candidate cut is a run of ``BAND_ROW_GAP`` or more rows blank across the
+    whole band. A candidate is only taken when the region ABOVE it is a table in
+    its own right -- a header with data under it (``_region_has_data``). Without
+    that test, the blank row between a parameter block and the header it belongs
+    to reads as a boundary and halves every worked-example sheet.
+    """
+    runs: List[Tuple[int, int]] = []
+    begin = 0
+    blank = 0
+    index = 0
+    for index, row in enumerate(rows):
+        occupied = any(
+            _text(row[col]) for col in range(start, end) if col < len(row))
+        if occupied:
+            blank = 0
+            continue
+        blank += 1
+        if blank < BAND_ROW_GAP:
+            continue
+        gap_start = index - blank + 1
+        if gap_start <= begin:
+            continue
+        if not (_region_has_data(rows, begin, gap_start, start, end)
+                and _has_own_header(rows, gap_start, start, end)):
+            continue
+        runs.append((begin, gap_start))
+        begin = index + 1
+        blank = 0
+        if len(runs) >= MAX_ROW_BANDS:
+            return runs
+    if begin < len(rows):
+        runs.append((begin, len(rows)))
+    return [r for r in runs if r[1] > r[0]] or [(0, len(rows))]
+
+
 def tables_from_rows(sheet: str, rows: Sequence[Sequence[Any]]) -> List[Table]:
     """Every table in one sheet, bands split, header kept as the header.
 
     A band with no header below the setup region still yields a table -- its
     columns are named ``col1..colN`` -- because a table whose columns are
     unnamed is still more answerable than a paragraph of tab-separated text.
+
+    Two splits, in this order, because they answer different questions:
+
+      1. COLUMNS. ``detect_bands`` cuts side-by-side tables out of one sheet --
+         three worked problems across one row range, each with its own header.
+      2. ROWS. ``_row_bands`` cuts stacked tables out of one column band --
+         a summary, then a blank row, then a detail table with a different
+         header. Each block gets its OWN header, found by ``header_row_index``
+         restricted to that block.
+
+    Without (2) the first header in the sheet was applied to every row below
+    it. Measured on the ME4 workbook's Sales Analysis: the header at row 22
+    ("Rank, SKU, Product Name, ...") was applied to 52 rows, so the 30 daily
+    trend rows stored a DATE in the ``rank`` column, and the category rollup the
+    sheet is named for was never a table. A row that holds a rank and nothing
+    else is the visible symptom; the invisible one is a query that succeeds and
+    returns the wrong column.
     """
     if not rows:
         return []
     header_index = header_row_index(rows)
     bands = detect_bands(rows, header_index)
-    tables: List[Table] = []
+    tables: List = []
+    # Numbered across BOTH splits, so a table name stays unique within the
+    # sheet and stable across rebuilds.
+    ordinal = 0
 
-    for band, (start, end) in enumerate(bands):
-        band_rows = _band_rows(rows, start, end)
-        if not band_rows:
-            continue
-        header_row, header_cells = 0, []
-        setup: List[Tuple[int, List[Any]]] = []
-        data: List[List[Any]] = []
-        if header_index >= 0:
-            for row_no, cells in band_rows:
-                if row_no == header_index + 1:
-                    header_row = row_no
-                    header_cells = _trim_trailing_blank(list(cells))
-                elif row_no < header_index + 1:
-                    setup.append((row_no, _trim_trailing_blank(list(cells))))
-                else:
-                    data.append(_trim_trailing_blank(list(cells)))
-        else:
-            data = [_trim_trailing_blank(list(c)) for _n, c in band_rows]
+    for start, end in bands:
+        for block_start, block_end in _row_bands(rows, start, end):
+            block = rows[block_start:block_end]
+            band_rows = _band_rows(block, start, end)
+            if not band_rows:
+                continue
+            # The header belongs to THIS block, so it is searched for here
+            # rather than taken from the sheet. A block with no header of its
+            # own -- a continuation table -- falls back to col1..colN.
+            local_header = header_row_index(block)
+            header_row, header_cells = 0, []
+            setup: List[Tuple[int, List]] = []
+            data: List[List] = []
+            if local_header >= 0:
+                for row_no, cells in band_rows:
+                    if row_no == local_header + 1:
+                        header_row = row_no + block_start
+                        header_cells = _trim_trailing_blank(list(cells))
+                    elif row_no < local_header + 1:
+                        setup.append((row_no + block_start,
+                                      _trim_trailing_blank(list(cells))))
+                    else:
+                        data.append(_trim_trailing_blank(list(cells)))
+            else:
+                data = [_trim_trailing_blank(list(c)) for _n, c in band_rows]
 
-        if not header_cells:
-            header_cells = [f"col{i + 1}" for i in range(max(
-                (len(r) for r in data), default=0))]
-        if not data and not header_cells:
-            continue
-        tables.append(Table(
-            sheet=sheet, band=band,
-            first_col=start + 1, last_col=end,
-            header_row=header_row, header=header_cells,
-            rows=data, setup_rows=setup,
-        ))
+            if not header_cells:
+                header_cells = [f"col{i + 1}" for i in range(max(
+                    (len(r) for r in data), default=0))]
+            if not data and not header_cells:
+                continue
+            tables.append(Table(
+                sheet=sheet, band=ordinal,
+                first_col=start + 1, last_col=end,
+                header_row=header_row, header=header_cells,
+                rows=data, setup_rows=setup,
+            ))
+            ordinal += 1
     return tables
 
 
@@ -453,6 +685,31 @@ def _quote_ident(name: str) -> str:
 
 
 def _value(cell: Any):
+    """One cell as a SQLite value, with ABSENCE kept distinct from zero.
+
+    ``None`` becomes SQL ``NULL``, not the empty string. The difference is not
+    cosmetic -- it decides whether a wrong answer is possible:
+
+      * ``''`` is a VALUE. In SQLite ``'' <= 28`` is false and ``'' = 0`` is
+        false, so a filter on it returns zero rows, ``SUM('')`` returns 0.0,
+        and the query reports ``status: "success"``. The model then says "the
+        inventory data is currently empty" about a 1,555-row table, and nothing
+        in the result contradicts it.
+      * ``NULL`` is ABSENT. ``SUM`` of a NULL column returns NULL, a comparison
+        against NULL returns NULL, and the model can see that the column holds
+        nothing rather than that the answer is zero.
+
+    The distinction was measured on the ME4 workbook, whose 9 computed columns
+    carry formulas with no cached result: ``SUM(total_qty)`` was 0.0 against a
+    truth of 77,609, ``SUM(stock_value_php)`` 0.0 against 2,727,342.23, and
+    every comparison over them returned nothing.
+
+    An empty STRING in the source is still ``''`` when the source says so --
+    this only changes ``None``, which is the "no value at all" signal openpyxl
+    gives for an unevaluated formula.
+    """
+    if cell is None:
+        return None
     number = parse_number(cell)
     return number if number is not None else _text(cell)
 
@@ -640,6 +897,86 @@ def open_readonly(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+# A result column that holds nothing at all is a finding, and the result has to
+# say which kind of nothing it is. Measured on the ME4 workbook: ``SELECT
+# SUM(total_qty) FROM inventory_b1`` returned NULL against a truth of 77,609,
+# and ``SELECT * FROM inventory_b1 LIMIT 5`` returned nine columns of NULL --
+# in both cases the model reported "0" or "the data is empty", because a bare
+# NULL in JSON is the one shape a reader supplies a number for.
+BLANK_RESULT_COLUMNS = 40
+
+
+def _blank_columns(rows: List, columns: List) -> List:
+    """Result columns whose every returned value is NULL or ''.
+
+    Only columns the query actually RETURNED are examined, so a filter that
+    matched no rows is not mistaken for a column that holds no data -- that is
+    ``row_count: 0``, a different and equally explicit statement.
+    """
+    out = []
+    if not rows:
+        return out
+    for name in columns[:BLANK_RESULT_COLUMNS]:
+        values = [row.get(name) for row in rows]
+        if all(v is None or (isinstance(v, str) and not v.strip())
+               for v in values):
+            nulls = sum(1 for v in values if v is None)
+            out.append({"column": name, "rows": len(values),
+                        "null": nulls, "empty": len(values) - nulls})
+    return out
+
+
+def _unevaluated_hint(db_path: str, blank: List) -> List:
+    """Which blank result columns are stored NULL because the formula never ran.
+
+    A column that is NULL in the table is not necessarily a column the query
+    failed on: it may be a formula whose result was never cached, which is a
+    property of the FILE and worth naming so the reader can stop looking. The
+    catalog does not carry that, so it is asked of the table itself: every row
+    NULL, on a table that has rows, is the shape an unevaluated formula leaves.
+    """
+    if not blank:
+        return []
+    hints = []
+    try:
+        conn = open_readonly(db_path)
+    except (ValueError, sqlite3.DatabaseError):
+        return hints
+    try:
+        for entry in blank:
+            name = str(entry["column"])
+            # The result column may be an aggregate or an alias, so the hint is
+            # only offered when a TABLE has that exact column name and it is
+            # NULL everywhere. Anything else is left alone rather than guessed.
+            found = None
+            try:
+                tables = conn.execute(
+                    "SELECT table_name, columns FROM _catalog").fetchall()
+            except sqlite3.DatabaseError:
+                tables = []
+            for table_name, cols_json in tables:
+                try:
+                    names = json.loads(cols_json or "[]")
+                except ValueError:
+                    continue
+                if name not in names:
+                    continue
+                try:
+                    row = conn.execute(
+                        f'SELECT COUNT(*) AS n, COUNT("{name}") AS filled '
+                        f'FROM "{table_name}"').fetchone()
+                except sqlite3.DatabaseError:
+                    continue
+                if row and row["n"] and not row["filled"]:
+                    found = table_name
+                    break
+            if found:
+                hints.append({"column": name, "table": found})
+    finally:
+        conn.close()
+    return hints
+
+
 def query(db_path: str, sql: str, limit: int = 200,
           max_chars: int = 0) -> dict:
     """Run one read-only statement. Returns rows as dicts plus the SQL run.
@@ -660,6 +997,24 @@ def query(db_path: str, sql: str, limit: int = 200,
 
     out = {"sql": statement, "columns": columns, "rows": rows,
            "row_count": len(rows), "truncated": more}
+    # Name the columns that returned nothing. Without this the result is a wall
+    # of NULLs and the reader supplies the missing word itself -- measured, it
+    # said "0" for a SUM over 1,555 rows whose formula was never evaluated.
+    blank = _blank_columns(rows, columns)
+    if blank:
+        out["blank_columns"] = blank
+        names = ", ".join(str(b["column"]) for b in blank[:6])
+        if len(blank) > 6:
+            names += f", and {len(blank) - 6} more"
+        out["note"] = (f"column(s) with no value in any returned row: {names}. "
+                       f"That is ABSENT data, not zero -- do not report 0.")
+        hints = _unevaluated_hint(db_path, blank)
+        if hints:
+            where = "; ".join(f'{h["column"]} in {h["table"]}' for h in hints)
+            out["note"] += (f" Stored NULL throughout: {where}. The workbook "
+                            f"holds a formula there with no saved result, so "
+                            f"the value was never calculated and is not in "
+                            f"the corpus.")
     if max_chars and max_chars > 0:
         text = json.dumps(out, ensure_ascii=False, default=str)
         while len(text) > max_chars and out["rows"]:
