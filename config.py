@@ -580,7 +580,13 @@ APPROVAL_MUTE_MAX_SECS = float(os.environ.get("WANDOG_APPROVAL_MUTE_MAX", 20))
 # number enforces it.
 #
 # 0 disables the cap (the old behaviour).
-MCP_MODEL_RESULT_CHARS = int(os.environ.get("WANDOG_MCP_MODEL_RESULT_CHARS", 8000))
+# RAISED 2026-12-04 from 8000 to 32000. 8000 was sized for a web search page,
+# but it is also the ceiling for `run_sql`, and a run_sql page is not a search
+# page: the ME4 workbook's Inventory table is 35 columns wide, so 200 rows of it
+# do not fit in 8000 chars and `tables.query` halved the page until they did --
+# the model then read 3 rows of a 1,555-row table and answered from them. 32,000
+# holds ~60 full-width rows, which is a page a person would call a page.
+MCP_MODEL_RESULT_CHARS = int(os.environ.get("WANDOG_MCP_MODEL_RESULT_CHARS", 32000))
 
 # A per-tool ceiling for the results that are legitimately larger than a
 # search page, and only for those.
@@ -606,6 +612,12 @@ MCP_MODEL_RESULT_CHARS = int(os.environ.get("WANDOG_MCP_MODEL_RESULT_CHARS", 800
 # 0 in this dict means "no cap for this tool".
 MCP_TOOL_RESULT_CHARS = {
     "read_document": int(os.environ.get("WANDOG_MCP_READ_RESULT_CHARS", "48000")),
+    # run_sql: the table corpus, which is the one result that is legitimately
+    # wide as well as long. 120,000 chars is ~100 rows of the widest real table
+    # (35 columns) -- past what any answer needs, and the query's own LIMIT is
+    # still the model's to set. A page cut to fit says so in `note`, and
+    # `truncated` is set, so nothing is lost silently.
+    "run_sql": int(os.environ.get("WANDOG_MCP_RUN_SQL_RESULT_CHARS", "120000")),
 }
 
 

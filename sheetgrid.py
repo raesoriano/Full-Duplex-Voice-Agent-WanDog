@@ -380,6 +380,48 @@ def table_name(sheet: str, band: int, header: Sequence[str]) -> str:
     return f"{stem}_b{band + 1}"
 
 
+def source_slug(source: str) -> str:
+    """A short, stable suffix for a document name: ``mighty_mart_inventory``.
+
+    Used only to break a table-name collision, so it has to be readable (the
+    model reads it in ``_catalog`` and types it in a query) and stable (the
+    same workbook must get the same table name on every rebuild).
+    """
+    stem = _text(os.path.basename(str(source or "")))
+    for ext in (".xlsx", ".xlsm", ".xls", ".ods", ".csv"):
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+            break
+    slug = _IDENT_BAD.sub("_", stem).strip("_").lower()
+    return slug[:48] or "src"
+
+
+def _free_table_name(name: str, source: str, taken: set) -> str:
+    """``inventory_b1`` -> ``inventory_b1__mighty_mart_inventory`` on a clash.
+
+    Two workbooks in one corpus can hold a sheet with the same name -- the ME4
+    sample has ``Inventory``, ``Store Info``, ``Suppliers``, ``Categories`` and
+    ``Dashboard`` in BOTH the 7-Eleven and the Mighty Mart workbook. The old
+    code refused the second table ("table inventory_b1 already exists") and put
+    it in ``skipped``, so 1,395 of Mighty Mart's rows were in the database file
+    and unreachable by any query, with nothing but a debug list saying so.
+
+    Suffixing instead of skipping keeps both, and ``_catalog`` still carries the
+    ``source`` column, so the model can tell which is which. ``taken`` is the
+    set of names already in this database, so the answer is deterministic for a
+    given corpus.
+    """
+    if name not in taken:
+        return name
+    candidate = f"{name}__{source_slug(source)}"
+    if candidate not in taken:
+        return candidate
+    n = 2
+    while f"{candidate}_{n}" in taken:
+        n += 1
+    return f"{candidate}_{n}"
+
+
 # =============================================================================
 # SQLITE
 # =============================================================================
@@ -465,6 +507,11 @@ def write_sqlite(entries: Iterable[dict], db_path: str,
                     conn.execute(f"DROP TABLE IF EXISTS {_quote_ident(name)}")
                 conn.execute("DELETE FROM _catalog WHERE source=?", (source,))
                 conn.execute("DELETE FROM _setup WHERE source=?", (source,))
+        # Every table name still standing. A name is claimed here before the
+        # CREATE, so a collision between two documents is broken by suffix
+        # (`_free_table_name`) instead of by dropping the second table.
+        existing = {n for (n,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         for entry in entries:
             source = entry.get("source") or ""
             sheet = entry.get("sheet") or ""
@@ -477,16 +524,19 @@ def write_sqlite(entries: Iterable[dict], db_path: str,
                                     "why": "no header or no rows"})
                     continue
                 ddl = ", ".join(f"{_quote_ident(c)}" for c in columns)
-                # CREATE, not CREATE IF NOT EXISTS: a name collision must be
-                # visible. Silently keeping the first table and skipping the
-                # second is how "the Newton-Raphson sheet is missing" becomes
-                # an answer about the wrong sheet.
-                if conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                        (name,)).fetchone():
-                    skipped.append({"sheet": sheet, "band": table.band,
-                                    "why": f"table {name} already exists"})
-                    continue
+                # Two workbooks in one corpus can both hold a sheet called
+                # `Inventory`. The name is `<sheet>_b<band>`, which does not
+                # carry the source, so the second one used to be refused here
+                # and dropped into `skipped` -- Mighty Mart's whole Inventory
+                # sheet (1,395 rows) was in the file and unreachable by any
+                # query. Suffix the name instead of losing the table.
+                #
+                # Still CREATE, not CREATE IF NOT EXISTS, and still a hard
+                # failure if the suffixed name is somehow also taken: a silent
+                # collision is how "the sheet is missing" becomes an answer
+                # about the wrong sheet.
+                name = _free_table_name(name, source, existing)
+                existing.add(name)
                 conn.execute(
                     f"CREATE TABLE {_quote_ident(name)} "
                     f"(row_no INTEGER, {ddl})")
@@ -527,7 +577,12 @@ def write_sqlite(entries: Iterable[dict], db_path: str,
                     (name, source, sheet, table.band,
                      f"{table.first_col}-{table.last_col}", table.header_row,
                      json.dumps(columns), len(table.rows), setup_text[:2000]))
-                written.append(table.describe())
+                # Report the name that was actually created, not `table.name`:
+                # on a collision the two differ, and a caller reading `tables`
+                # to learn what it can query must not be told the old name.
+                described = table.describe()
+                described["table"] = name
+                written.append(described)
         conn.commit()
     finally:
         conn.close()

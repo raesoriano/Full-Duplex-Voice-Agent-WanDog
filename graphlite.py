@@ -71,6 +71,7 @@ import json
 import os
 import re
 import sqlite3
+from collections import deque
 from typing import Any, Dict, Iterable, List, Optional
 
 GRAPH_FILENAME = "graph.sqlite3"
@@ -218,23 +219,36 @@ def _fragment_spans(body: str):
 
 
 def _standalone_words(body: str, spans) -> Dict[str, int]:
-    """Capitalised single words, with how many of their occurrences stand alone.
+    """Words, with how many of their occurrences stand alone.
 
     "Stands alone" means the occurrence is not inside a multi-word name. A word
     whose every occurrence is inside one ("method" in "Secant Method") is a
     fragment and returns 0.
+
+    ONE PASS OVER THE BODY, not one pass per distinct word. The old form called
+    `re.finditer` once for every word in the document and, inside that loop,
+    walked every phrase span -- so a 351k-char workbook (the ME4 7-Eleven
+    workbook, once MAX_DOC_CHARS stopped cutting it at 200k) took minutes and
+    the ingest appeared to hang. `write_graph` never returned. Measured: the
+    same corpus that ingested in 12 s under the 200k cap did not finish in 280 s
+    without one. The spans are non-overlapping and sorted, so one pointer
+    decides "inside" in constant amortised time and the whole pass is linear.
     """
-    out: Dict[str, int] = {}
-    for word in _SINGLE.findall(body):
-        total = 0
-        inside = 0
-        for m in re.finditer(r"(?<![A-Za-z\-])" + re.escape(word) +
-                             r"(?![A-Za-z\-])", body):
-            total += 1
-            if any(lo <= m.start() and m.end() <= hi for lo, hi in spans):
-                inside += 1
-        out.update({word: max(0, total - inside)})
-    return out
+    totals: Dict[str, int] = {}
+    insides: Dict[str, int] = {}
+    # A cursor over the sorted, non-overlapping spans, advanced only forward.
+    # Each span is visited once for the whole body instead of once per word.
+    remaining = deque(sorted(spans))
+    cur = remaining.popleft() if remaining else None
+    for m in _SINGLE.finditer(body):
+        word = m.group(0)
+        start, end = m.start(), m.end()
+        while cur is not None and cur[1] <= start:
+            cur = remaining.popleft() if remaining else None
+        if cur is not None and cur[0] <= start and end <= cur[1]:
+            insides.update({word: insides.get(word, 0) + 1})
+        totals.update({word: totals.get(word, 0) + 1})
+    return {w: max(0, c - insides.get(w, 0)) for w, c in totals.items()}
 
 
 def mid_sentence_words(text: str) -> set:

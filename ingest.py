@@ -154,12 +154,25 @@ _MAGIC = {
 }
 
 # A PDF's page text is what the model reads, so the cap is per document and it
-# is reported when it bites (§4.7). 200k chars is ~50k tokens: comfortably more
-# than any question needs from one file, and small enough that a 200 MB CSV
-# does not become an index of itself.
-MAX_DOC_CHARS = int(os.environ.get("WANDOG_INGEST_MAX_CHARS", "200000"))
+# is reported when it bites (§4.7).
+#
+# 200k was measured wrong on the ME4 workbook: the file's own text is 351,668
+# chars over 10 sheets, so the cap cut it at sheet "Inventory" and the four
+# sheets after it -- Categories, Suppliers, Deliveries, Sales Analysis, Reorder
+# Report, Cycle Count, Field Guide -- were never searchable. The agent was then
+# asked "which category earns the most" and correctly said the file did not say.
+#
+# 2,000,000 chars is ~500k tokens, which is past any single-document question
+# and still bounded: the cap exists so that a 200 MB CSV does not become an
+# index of itself, and at 2M that is still true. 0 disables it entirely.
+MAX_DOC_CHARS = int(os.environ.get("WANDOG_INGEST_MAX_CHARS", "2000000"))
 # Per-sheet row cap. Matches OnIt's MAX_SHEET_ROWS so the two agree.
-MAX_SHEET_ROWS = int(os.environ.get("WANDOG_INGEST_MAX_ROWS", "5000"))
+#
+# 5,000 rows was a guess at "no real sheet is bigger"; the ME4 Inventory sheet
+# is 1,556 rows and Mighty Mart's is 1,396, so it never bit -- but a 20,000-row
+# export would have been silently cut at a quarter of itself. 200,000 is above
+# the point where a sheet is a database rather than a sheet.
+MAX_SHEET_ROWS = int(os.environ.get("WANDOG_INGEST_MAX_ROWS", "200000"))
 # Archive guards (§4.3).
 MAX_ARCHIVE_BYTES = int(os.environ.get("WANDOG_INGEST_MAX_ARCHIVE", str(2 * 1024**3)))
 MAX_ARCHIVE_MEMBERS = int(os.environ.get("WANDOG_INGEST_MAX_MEMBERS", "20000"))
