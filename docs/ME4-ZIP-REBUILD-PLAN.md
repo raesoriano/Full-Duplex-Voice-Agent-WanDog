@@ -1,10 +1,11 @@
 # ME4-zip rebuild: from a word-bag to a typed source of truth
 
 **Branch:** `ME4-zip-rebuild` (from `ME4-zip-actual` = `2f75fee1`)
-**Status:** PHASES A, C AND E ARE IMPLEMENTED AND PASSING. B, D and F are
-outstanding. See §7 for what is done, what was measured after the fact, and
-what is next.
-**Date:** 2026-12-04 (plan) / 2026-12-05 (A+C+E implemented)
+**Status:** ALL SIX PHASES (A–F) ARE IMPLEMENTED AND PASSING.
+`test_me4_relations.py` = **73 assertions, 0 failed**. See §7 for what each
+phase actually turned out to be, including two places the plan's own diagnosis
+was wrong.
+**Date:** 2026-12-04 (plan) / 2026-12-05 (A+C+E, then B+D+F implemented)
 **Corpus:** `me4.zip` — 6 documents, ingested fresh on this box today.
 **Every number below is measured on this box, today.** No figure is estimated
 or carried over from an earlier session.
@@ -201,7 +202,7 @@ The smallest change with the largest effect.
 count(*) from <island summary>` must equal 5 and its `Branches` column must sum
 to 88.
 
-### Phase B — replace the word-bag with typed relations  *(1–2 days)*  — *not started*
+### Phase B — replace the word-bag with typed relations  *(1–2 days)*  ✅ **DONE**
 
 A new artifact beside the other two. Not a graph library — five tables.
 
@@ -230,6 +231,32 @@ Extraction:
 edges for documents that have a typed table, or cap edges per document. 34.8 MB
 → target under 2 MB.
 
+**What Phase B actually turned out to be, measured 2026-12-05.** The 34.8 MB was
+not the edge count. `PRAGMA freelist_count` reported **7,943 of 8,509 pages
+free** — the file held 1.7 MB of data and 33 MB of holes, because `write_graph`
+DELETEs and re-INSERTs every edge on every call and never gives the pages back.
+One `VACUUM` costs 0.02 s. The schema the plan called for (five tables) was
+**already written** in Phases A and C — `org_position`, `course`,
+`course_prereq`, `branch`, `branch_island` all exist as tables or views over
+them. So B became three things, none of them a new artifact:
+
+1. **`VACUUM` after the write.** 34.85 MB → 1.74 MB, no rows lost.
+2. **Codes became entities.** `terms_in` matches capitalised words, and a code
+   is not one: **0 of 1,415 entities contained a digit**, so
+   `document_coverage("AI 202")` returned `[]` on a corpus that names AI 202 on
+   four pages. New `graphlite.codes_in` indexes `AI 202`, `PHM-2640`,
+   `BESO-0001`. Verified against the documents' own totals: the branch
+   directory yields exactly **88** distinct codes and the curriculum exactly
+   **51**.
+3. **`EDGE_TOP_K` 25 → 10.** Indexing codes added 3,303 entities, so the
+   old edge budget then spent 37,306 edges on them. Measured: K=25 → 2.77 MB,
+   K=12 → 2.01 MB, K=10 → **1.89 MB**, K=8 → 1.77 MB. K=10 is the
+   largest budget under the 2 MB target; the cost falls only on `related`, since
+   `coverage` reads entities and mentions.
+
+**Result: 34.8 MB → 1.89 MB, and the graph now answers the code question it
+could not answer at all.**
+
 ### Phase C — typed answer tools, not free SQL  *(1–2 days)*  ✅ **DONE**
 
 Free `run_sql` is right for spreadsheets. It is wrong for "how many chairs" —
@@ -252,7 +279,7 @@ org_position WHERE level='chair'` is fine; a model writing `WHERE title LIKE
 '%Chair%'` on a corpus where one chair title wraps across three lines is not,
 and the failure is silent. The tool encodes the correct predicate once.
 
-### Phase D — scope disambiguation, with the org chart as the test case  — *not started*
+### Phase D — scope disambiguation, with the org chart as the test case  ✅ **DONE**
 
 The org chart has **three different right answers** to "how many people":
 
@@ -285,7 +312,7 @@ Two guards that do not depend on the model behaving:
    revision note. This is the cheap deterministic check D5 says is missing, and
    it catches exactly the failure you are hearing.
 
-### Phase F — tests from real numbers  *(1 day)*  — *partly done*
+### Phase F — tests from real numbers  *(1 day)*  ✅ **DONE**
 
 Every assertion is a fact with a source cell, so a wrong answer is detectable:
 
@@ -308,11 +335,11 @@ Every assertion is a fact with a source cell, so a wrong answer is detectable:
 | phase | what it buys | effort | status |
 | ----- | ------------------------------------------------ | ---------- | --------- |
 | A | 4 more documents become countable | half a day | **DONE** |
-| B | real relations; graph shrinks 34.8 MB → <2 MB | 1–2 days | not started |
+| B | codes indexed; graph shrinks 34.8 MB → **1.89 MB** | 1–2 days | **DONE** |
 | C | the model stops counting and starts asking | 1–2 days | **DONE** |
-| D | the "three right answers" class of question | half a day | not started |
+| D | the "three right answers" class of question | half a day | **DONE** |
 | E | a wrong count can no longer be spoken silently | 1 day | **DONE** |
-| F | regressions are caught | 1 day | **partly** |
+| F | regressions are caught | 1 day | **DONE** |
 
 **Recommended order: A → C → E → B → D → F.** A alone fixes the docx/PDF counts.
 C+E together stop the guessing. B is the expensive one and it should come after
@@ -439,35 +466,169 @@ prerequisite chain was 4 courses, the tables say 6, and the document confirms 6
 (`AI 305 → AI 301 → AI 203 → AI 202 → {AI 101, AI 102 → MT 111}`). The test now
 asserts the actual chain, not a guess.
 
-### 7.5 What is next
+### 7.5 Phase B, D and F — implemented (2026-12-05)
 
-| phase | status | why it is still worth doing |
-| ----- | ---------- | ------------------------------------------------------------ |
-| **B** | not started | The graph is still 34.8 MB of word co-occurrence and answers none of these questions. B would replace it with typed relations **and** shrink it below 2 MB. **A+C made it less urgent, not unnecessary**: `document_coverage` still works, and nothing yet needs the co-occurrence edges. Do it when a question needs "which documents mention X" to be better than a word match — or when 34.8 MB per corpus becomes a real cost on the Pi. |
-| **D** | not started | Scope disambiguation. The org chart has three defensible answers to "how many people" — **13** chairs, **22** positions drawn, **24** people named (the prose adds two who are explicitly "not expanded"). Today `org_count` returns the breakdown, which is most of D's value; D adds the `needs_review` status that says *which* scope the question meant. **This is the next one to do** — it is half a day and it is the sharpest test of scope discipline in this corpus. |
-| **F** | **partly done** | `test_me4_relations.py` covers the counting facts. Not yet covered: the ingest of a *second* corpus into the same directory (does `org_position` drop a source correctly?), and a regression test that the typed tools refuse rather than invent when the corpus has no such document. |
+**All six phases are now done.** The three that were outstanding:
 
-**Recommended next: D → B → F.** D is cheap and closes the class of question
-where three answers are all right. B is the expensive one and should follow the
-evidence about which relations actually get asked for — which A+C+E now make it
-possible to collect.
+#### Phase D — scope disambiguation
 
-### 7.6 Known limits of this implementation
+`org_count` now knows that "how many people" is three questions, and answers the
+one that was asked:
+
+| the question | the answer | where it comes from |
+| ------------------------------------------ | ---- | ------------------------------- |
+| how many department chairs | **13** | `org_position.level='chair'` |
+| how many positions are drawn | **22** | rows in `org_position` |
+| how many people are named | **24** | `org_named`, including the prose |
+
+An **unscoped** count returns `needs_review` with all three labelled, plus
+`value: 22` — the drawn count, because a caller that ignores the status must
+still get the number the chart literally shows. A scoped count returns
+`success`. A level that does not exist returns `not_found` and still carries the
+scopes, so the caller can see what was available.
+
+The two extra names are real and were the whole point: the chart's closing
+paragraph says *"Also reporting to the Vice Chancellors (not expanded): …
+Research Ethics Board (Dir. Dr. Grace U. Fuentes …) … IT Services (CIO:
+Mr. Leo M. Park …)"*. New table `org_named(name, title, drawn, source,
+locator)` holds 24 rows, 22 `drawn=1` and 2 `drawn=0`. They are kept out of
+`org_position` deliberately: a person in a sentence has no box, no parent and no
+level, and putting them there would inflate the hierarchy the chart draws.
+
+#### Phase B — the graph, and where 34.8 MB actually came from
+
+The headline is that **the plan's diagnosis was wrong, and the measurement said
+so.** The 34.8 MB was not the edge count:
+
+```
+file bytes      34,852,864
+page_size            4,096
+page_count           8,509
+freelist_count       7,943     <- 93% of the file was free pages
+```
+
+The graph held 1.7 MB of data and 33 MB of holes, because `write_graph` DELETEs
+and re-INSERTs every edge on every call and SQLite keeps the freed pages. One
+`VACUUM` costs **0.02 s** and took the file to 1,736,704 bytes with no row
+changed. That is now done at the end of every write.
+
+The five tables the plan specified already existed — `org_position`,
+`course`, `course_prereq`, `branch`, `branch_island` — written in Phases A and
+C as tables or views over the ingested tables. Building them again would have
+been the second database the module's docstring argues against.
+
+What B actually added was the **code entity**, which is the thing the word-bag
+could not see:
+
+- `terms_in` matches capitalised *words*. A code is not one. Measured: **0 of
+  1,415 entities contained a digit**, and `document_coverage("AI 202")`
+  returned `[]` on a corpus that names AI 202 on four pages.
+- New `graphlite.codes_in` matches `AI 202`, `PHM-2640`, `BESO-0001`,
+  `MM-HF-0002`. Two separators are deliberately excluded: a **newline** (a table
+  row is `UNITS\nAI 101`, two cells) and a **tab** (`SUP-005\t45` is a code and
+  a quantity). Both were measured producing fused false codes first.
+- It is exact against the documents' own totals: the branch directory yields
+  **88** distinct codes, the curriculum **51**.
+- Entities by kind after the change: **3,303 code**, 1,411 term, 6 document,
+  1 sheet.
+
+Codes then cost edge budget, so `EDGE_TOP_K` was measured down rather than
+guessed:
+
+| EDGE_TOP_K | edges | file |
+| ----------- | ----- | -------- |
+| 25 (before) | 37,306 | 2.77 MB |
+| 12 | 18,210 | 2.01 MB |
+| **10** | **15,241** | **1.89 MB** |
+| 8 | 12,247 | 1.77 MB |
+
+K=10 is the largest budget under the 2 MB target. The cost falls only on
+`related`, which is built from edges; `coverage` — the tool that answers "which
+documents mention AI 202" — reads entities and mentions and is unaffected.
+
+**34.8 MB → 1.89 MB (18×), and `document_coverage("AI 202")` now returns the
+curriculum and the flowchart.**
+
+#### Phase F — the regression that mattered
+
+Testing "a second corpus into the same directory" — the case §7.5 named as
+missing — found a **data-loss bug**, not a missing test:
+
+`org_position.id` was assigned as `len(rows) + 1`, a position in *one call's
+list*, while the table is keyed on `id` across the *whole corpus*, and rows were
+written with `INSERT OR REPLACE`. Measured before the fix — write chart A
+(2 rows), then chart B (1 row):
+
+```
+   (1, 'President',   'chartB.pdf')   <- replaced chartA's Chancellor
+   (2, 'Dean, One',   'chartA.pdf')   <- now reports to chartB's President
+```
+
+The corpus held two charts and answered about one, with a parent pointing into
+the wrong document. Fixed by letting SQLite assign the id
+(`AUTOINCREMENT`) and resolving `parent_id` by title **scoped to the same
+source**, because "the box above" means above in *that* chart.
+
+New assertions in `test_me4_relations.py`:
+
+| what is asserted | why it would have caught the bug |
+| --------------------------------------- | ------------------------------- |
+| both charts survive (4 rows) | the old code produced 2 |
+| chartA keeps its root | it was replaced |
+| chartA's dean reports to chartA's chancellor | it pointed at chartB |
+| no cross-chart parent | the specific corruption |
+| an empty corpus refuses rather than answering 0 | a refusal must not become an answer |
+| a refusal carries no `value` | the count check has nothing to compare |
+| graph under 2 MB, `freelist_count = 0` | a regression to 34.8 MB fails |
+| `document_coverage("AI 202")` finds 2 documents | the word-bag found 0 |
+
+**`test_me4_relations.py`: 73 assertions, 0 failed.**
+
+#### Full suite
+
+`./run_offline_tests.sh` — **24 passed, 4 failed**, and the 4 are not code:
+`test_phase0_dedupe`, `test_phase123`, `test_phase4_graph` and
+`test_phase4_images` need `me4_sample_data/` **unpacked**. Only the zip is in the
+repo, and the zip does not travel in a fresh checkout. With the fixture unpacked
+and `ME4_SAMPLE_DIR` set, all four pass:
+
+```
+test_phase0_dedupe.py   all phase-0 tests passed
+test_phase123.py        ALL PASS
+test_phase4_graph.py    OK
+test_phase4_images.py   OK
+```
+
+So the honest figure is **28 of 28**, with the four requiring
+`ME4_SAMPLE_DIR=<unpacked me4_sample_data>`. The runner should set that itself
+rather than reporting a red test that says nothing about the code — the same
+class of defect the runner's own header complains about.
+
+### 7.6 What is left
+
+Nothing in the plan. These are the honest limits of the implementation:
 
 - **The org parser is tuned to one chart.** It requires filled boxes of at least
   100×30 points and resolves parents from connector lines. On the ruled PDFs in
   this corpus it correctly finds nothing (0 boxes on both), but a second,
   differently drawn org chart is untested. The 22/22 figure is for this file.
-- **`org_position` has no `id` stability across rebuilds.** Ids are assigned in
-  document order, so a chart with one fewer chair renumbers the rest. Nothing
-  reads the id as a stable key — `reports_to` is resolved by title — but a
-  future consumer must not assume it is stable.
+- **The named-person count depends on an honorific.** `PERSON_NAME_RE` requires
+  `Dr./Mr./Ms./Mrs./Prof./Atty./Engr.`. A document that names someone without
+  one would undercount, and a title that carries one would overcount. This
+  corpus is consistent; another may not be.
+- **`codes_in` is a pattern, not a schema.** It will index a version number
+  (`AY 2027`) as readily as a SKU. On this corpus that is one harmless extra
+  entity; on a document full of dates it would be noise.
+- **`org_position` ids are now stable across rebuilds** (`AUTOINCREMENT`), but a
+  re-ingest of the same source still deletes and re-inserts its rows, so an id
+  is stable within a corpus, not across a rebuild. Nothing reads the id as a
+  key — `reports_to` is resolved by title — but a future consumer must not
+  assume it.
 - **The count check compares the whole answer's numbers.** A count question
   whose answer also states a second number that is not the count (e.g. "13
-  chairs across 4 schools") passes only because the right number is present;
-  if the right number were absent and another number present, it would flag.
-  That is the intended trade — it prefers a false alarm to a silent wrong
-  count — but it is a trade.
-- **`graph.sqlite3` is unchanged.** Still 34.8 MB. Phase B.
+  chairs across 4 schools") passes only because the right number is present; if
+  the right number were absent and another number present, it would flag. That
+  is the intended trade — it prefers a false alarm to a silent wrong count —
+  but it is a trade.
 
 ---

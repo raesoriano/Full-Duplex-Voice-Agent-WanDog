@@ -3442,7 +3442,7 @@ def write_table_corpus(docs: Iterable, dest_dir: str) -> dict:
 # because there is no header: the values come from the drawn boxes.
 ORG_SCHEMA = """
 CREATE TABLE IF NOT EXISTS org_position (
-    id          INTEGER PRIMARY KEY,
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
     title       TEXT,          -- "Dept. Chair, AI Systems"
     holder      TEXT,          -- "Dr. Noah F. Garcia"
     credentials TEXT,          -- "Ph.D. CS (CMU)"
@@ -3452,6 +3452,24 @@ CREATE TABLE IF NOT EXISTS org_position (
     source      TEXT,
     locator     TEXT,
     box         TEXT           -- x0,y0,x1,y1 -- the geometry, kept as evidence
+);
+
+-- Phase D: the people the document NAMES, which is a different set from the
+-- positions it DRAWS. On UAI_Org_Chart.pdf the chart has 22 boxes and the
+-- prose names 2 more who are explicitly "not expanded", so "how many people"
+-- has three defensible answers: 13 chairs, 22 drawn, 24 named.
+--
+-- Kept as its own table rather than as rows in `org_position`, because a
+-- person in a sentence has no box, no parent and no level -- putting them in
+-- `org_position` would make them countable as positions and inflate the
+-- hierarchy the chart actually draws.
+CREATE TABLE IF NOT EXISTS org_named (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT,          -- "Grace U. Fuentes"
+    title       TEXT,          -- "Dir., Research Ethics Board" when the prose says
+    drawn       INTEGER,       -- 1 when a box in this document holds them
+    source      TEXT,
+    locator     TEXT
 );
 """
 
@@ -3500,6 +3518,7 @@ def _write_org_positions(docs: Iterable, db_path: str) -> dict:
         conn.executescript(ORG_SCHEMA)
         for source in sorted(sources):
             conn.execute("DELETE FROM org_position WHERE source=?", (source,))
+            conn.execute("DELETE FROM org_named WHERE source=?", (source,))
         # A source the corpus no longer holds must not keep its positions. The
         # same rule the tables follow, for the same reason.
         live = _corpus_source_names(os.path.dirname(db_path) or ".")
@@ -3507,24 +3526,153 @@ def _write_org_positions(docs: Iterable, db_path: str) -> dict:
                 "SELECT DISTINCT source FROM org_position").fetchall():
             if source not in live and source not in sources:
                 conn.execute("DELETE FROM org_position WHERE source=?", (source,))
+        for (source,) in conn.execute(
+                "SELECT DISTINCT source FROM org_named").fetchall():
+            if source not in live and source not in sources:
+                conn.execute("DELETE FROM org_named WHERE source=?", (source,))
         if rows:
-            # Resolve parent_text to an id now, so the tool does not have to
-            # match titles at query time and get it wrong on a duplicate.
-            by_text = {}
-            for row in rows:
-                by_text.setdefault(row["title"], row["id"])
+            # The id must NOT be a position in this call's list.
+            #
+            # It was `len(rows) + 1`, which is a per-call index written into a
+            # table keyed on id -- so the first box of every chart in the corpus
+            # claimed id 1. Measured: a second chart uploaded into the same
+            # directory REPLACED the first chart's Chancellor and re-pointed its
+            # Dean at the second chart's root. The corpus then held two charts
+            # and answered about one of them.
+            #
+            # SQLite assigns the id now, and the parent is resolved by TITLE
+            # WITHIN THE SAME SOURCE, which is what "the box above" means.
             conn.executemany(
-                "INSERT OR REPLACE INTO org_position "
-                "(id,title,holder,credentials,level,parent_id,reports_to,"
-                "source,locator,box) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                [(r["id"], r["title"], r["holder"], r["credentials"], r["level"],
-                  by_text.get(_split_position(r["parent_text"])[0]),
+                "INSERT INTO org_position "
+                "(title,holder,credentials,level,reports_to,source,locator,box) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                [(r["title"], r["holder"], r["credentials"], r["level"],
                   _split_position(r["parent_text"])[0],
                   r["source"], r["locator"], r["box"]) for r in rows])
+            # Second pass: the ids exist now, so a parent can be looked up.
+            # Scoped by source, because two charts both draw a "Chancellor".
+            for r in rows:
+                parent_title = _split_position(r["parent_text"])[0]
+                if not parent_title:
+                    continue
+                found = conn.execute(
+                    "SELECT id FROM org_position WHERE source=? AND title=? "
+                    "AND id <> (SELECT MAX(id) FROM org_position "
+                    "           WHERE source=? AND title=? AND locator=?) "
+                    "LIMIT 1",
+                    (r["source"], parent_title, r["source"], r["title"],
+                     r["locator"])).fetchone()
+                if found is None:
+                    found = conn.execute(
+                        "SELECT id FROM org_position WHERE source=? AND title=? "
+                        "LIMIT 1", (r["source"], parent_title)).fetchone()
+                if found is not None:
+                    conn.execute(
+                        "UPDATE org_position SET parent_id=? "
+                        "WHERE source=? AND title=? AND locator=?",
+                        (found[0], r["source"], r["title"], r["locator"]))
+            # The people the prose names but the chart does not draw.
+            _write_named_people(conn, rows, sources)
         conn.commit()
         return {"written": len(rows), "sources": len(sources)}
     finally:
         conn.close()
+
+
+def _write_named_people(conn, rows: Iterable, sources: Iterable) -> int:
+    """Record everyone the chart NAMES, drawn or only described.
+
+    Phase D's third count. The chart draws 22 boxes; its closing paragraph says
+
+        "Also reporting to the Vice Chancellors (not expanded): ... Research
+         Ethics Board (Dir. Dr. Grace U. Fuentes ...) ... IT Services (CIO:
+         Mr. Leo M. Park ...)"
+
+    so the document names 24 people while drawing 22 positions. Both are true,
+    and a tool that knows only one of them cannot say which the caller meant.
+
+    `drawn` marks which is which, because "how many people are on the chart" is
+    a different question from "how many people does this document name".
+    """
+    # The box's holder keeps the honorific ("Dr. Noah F. Garcia"); the regex
+    # strips it ("Noah F. Garcia"). Comparing the two as written marked every
+    # drawn person as undrawn, which doubled the count to 46. The honorific is
+    # therefore removed from BOTH sides before the comparison.
+    drawn = set()
+    for r in rows:
+        holder = _person_key(r.get("holder") or "")
+        if holder:
+            drawn.add(holder)
+
+    named = []
+    for source in sorted(sources):
+        text = _org_source_text(conn, source)
+        for name in _named_people_in(text):
+            key = _person_key(name)
+            named.append({"name": name, "drawn": 1 if key in drawn else 0,
+                          "source": source, "locator": "page 1 prose"})
+        # A box's holder is named even when the prose never repeats them.
+        already = {_person_key(n["name"]) for n in named}
+        for holder in sorted(drawn):
+            if holder not in already:
+                named.append({"name": holder, "drawn": 1, "source": source,
+                              "locator": "page 1 box"})
+    if named:
+        conn.executemany(
+            "INSERT INTO org_named(name,title,drawn,source,locator) "
+            "VALUES (?,?,?,?,?)",
+            [(n["name"], "", n["drawn"], n["source"], n["locator"])
+             for n in named])
+    return len(named)
+
+
+def _org_source_text(conn, source: str) -> str:
+    """The prose of one source, from the corpus markdown beside the database.
+
+    The box text is already in `org_position`; what this needs is the PARAGRAPH
+    the boxes do not contain, and that lives in the `.md` the same ingest wrote.
+    """
+    corpus = os.path.dirname(conn.execute("PRAGMA database_list").fetchone()[2])
+    if not corpus:
+        return ""
+    for path in Path(corpus).glob("*.md"):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                body = fh.read()
+        except OSError:
+            continue
+        if f"Source: {source}" in body[:400]:
+            return body
+    return ""
+
+
+def _person_key(name: str) -> str:
+    """A person's name without the honorific, for comparing two spellings.
+
+    "Dr. Noah F. Garcia" and "Noah F. Garcia" are one person, and the chart
+    writes them both ways -- the box carries the honorific, the closing
+    paragraph sometimes does too and sometimes does not.
+    """
+    name = " ".join((name or "").split())
+    name = re.sub(r"^(?:Dr|Mr|Ms|Mrs|Prof|Atty|Engr)\.?\s+", "", name)
+    return name.strip()
+
+
+def _named_people_in(text: str) -> List[str]:
+    """Names carrying an honorific, deduplicated, in first-appearance order.
+
+    The honorific is required. Without it a title counts as a person: this
+    chart's boxes read "Dept. Chair, AI Systems", and a bare capitalised-phrase
+    match would put "AI Systems" on the list of people.
+    """
+    import relations
+
+    seen: List[str] = []
+    for name in relations.PERSON_NAME_RE.findall(text or ""):
+        name = " ".join(name.split())
+        if name and name not in seen:
+            seen.append(name)
+    return seen
 
 
 def _split_position(text: str) -> tuple:

@@ -49,6 +49,23 @@ NON_COURSE_PREREQ_RE = re.compile(
 
 ORG_TABLE = "org_position"
 
+# Phase D: a person's name as this corpus writes it -- an honorific, then one
+# to three capitalised words. Used to count the people NAMED, which is a
+# different question from the positions DRAWN.
+#
+# Measured on UAI_Org_Chart.pdf: 24 matches, 22 of them the drawn boxes and 2
+# from the "not expanded" prose. The regex is deliberately narrow (an honorific
+# is required) because a bare capitalised phrase in this chart is a title, not a
+# name: "Dept. Chair, AI Systems" would otherwise count as a person.
+PERSON_NAME_RE = re.compile(
+    r"\b(?:Dr|Mr|Ms|Mrs|Prof|Atty|Engr)\.?\s+"
+    r"([A-Z][A-Za-z'\-]+(?:\s+[A-Z]\.)?(?:\s+[A-Z][A-Za-z'\-]+){1,3})")
+
+# A position title that the chart draws as a LEVEL, in the order the chart
+# stacks them. Kept here rather than derived, because "vice chancellor" and
+# "chancellor" share a word and a substring match gets the hierarchy wrong.
+ORG_LEVELS = ("chancellor", "vice chancellor", "dean", "chair")
+
 
 # ---------------------------------------------------------------------------
 # Reading the tables that exist
@@ -354,30 +371,107 @@ def org_count(db_path: str, level: str = "") -> Dict[str, Any]:
     try:
         if not _has_org_table(conn):
             return _status("not_found", "no org chart in this corpus")
-        levels = conn.execute(
-            "SELECT level, COUNT(*) FROM org_position GROUP BY level "
-            "ORDER BY level").fetchall()
-        by_level = {str(lv): n for lv, n in levels}
-        total = sum(by_level.values())
+        scopes = _org_scopes(conn)
+        by_level = scopes["by_level"]
+        total = scopes["positions"]
+        # An empty table is not a corpus with zero positions -- it is a corpus
+        # with no org chart, and the difference is a refusal versus a "0".
+        # `_has_org_table` only proves the DDL ran, which it does for every
+        # ingest because the schema is executed unconditionally.
+        if not total:
+            return _status("not_found", "the org chart holds no positions")
+        evidence = _org_evidence(conn)
         if level:
             wanted = _norm(level)
-            hit = [n for lv, n in levels if _norm(str(lv)) == wanted]
+            hit = [n for lv, n in by_level.items() if _norm(lv) == wanted]
             if not hit:
-                # `chair` is not a level name; the level is `Dept. Chair`. A
-                # substring match is what makes the tool usable, and the
-                # breakdown is returned either way so the caller can see why.
-                hit = [n for lv, n in levels if wanted and wanted in _norm(str(lv))]
+                # `chair` is not a level name; the level is `chair` in this
+                # table but a caller says "chairs". A substring match is what
+                # makes the tool usable, and the breakdown is returned either
+                # way so the caller can see why.
+                hit = [n for lv, n in by_level.items()
+                       if wanted and wanted in _norm(lv)]
             if not hit:
                 return _status(
                     "not_found", f"no level matching {level!r}",
-                    breakdown=by_level, value=total)
+                    breakdown=by_level, value=total, scopes=scopes["scopes"])
             return {"status": "success", "value": sum(hit),
                     "level": level, "breakdown": by_level, "total": total,
-                    "evidence": _org_evidence(conn)}
-        return {"status": "success", "value": total, "breakdown": by_level,
-                "total": total, "evidence": _org_evidence(conn)}
+                    "scopes": scopes["scopes"], "evidence": evidence}
+        return _org_ambiguous(level, total, by_level, scopes, evidence)
     finally:
         conn.close()
+
+
+def _org_scopes(conn) -> Dict[str, Any]:
+    """The three counts this chart supports, each with its own question.
+
+    Measured on UAI_Org_Chart.pdf: 13 chairs, 22 positions drawn, 24 people
+    named. All three are right, and which one is wanted depends on the word the
+    caller used. Returning one of them unlabelled is how a right answer gets
+    spoken as a wrong one -- the failure Phase D exists to stop.
+    """
+    rows = conn.execute(
+        "SELECT level, holder, title FROM org_position").fetchall()
+    by_level: Dict[str, int] = {}
+    for lv, _holder, _title in rows:
+        by_level[str(lv)] = by_level.get(str(lv), 0) + 1
+    holders = {(_norm(str(h)) if h else "") for _lv, h, _t in rows}
+    holders.discard("")
+    # The named set comes from `org_named` when the ingester wrote it, because
+    # the prose adds people the boxes do not hold. Falling back to the holders
+    # keeps an older corpus answerable rather than crashing on it.
+    named = len(holders)
+    if _exists(conn, "org_named"):
+        row = conn.execute("SELECT COUNT(DISTINCT name) FROM org_named").fetchone()
+        if row and row[0]:
+            named = row[0]
+    return {
+        "by_level": by_level,
+        "positions": len(rows),
+        "people_named": named,
+        "people_in_chart": len(holders),
+        "scopes": {
+            "chairs": by_level.get("chair", 0),
+            "positions": len(rows),
+            "people_named": named,
+            "people_in_chart": len(holders),
+        },
+    }
+
+
+def _org_ambiguous(level: str, total: int, by_level: Dict[str, int],
+                   scopes: Dict[str, Any], evidence: List) -> Dict[str, Any]:
+    """An unscoped "how many people" is answered with all three, not one.
+
+    `needs_review` is the status the plan doc's Rule 4 asks for: the tool knows
+    the answer is scope-dependent, so it says so instead of guessing. The
+    caller can then ask which one, or read the labels.
+
+    `value` is still filled -- with the DRAWN POSITIONS count -- because a
+    caller that ignores the status must get the number the chart literally
+    shows, not a silently larger one.
+    """
+    named = scopes["people_named"]
+    in_chart = scopes["people_in_chart"]
+    out: Dict[str, Any] = {
+        "status": "needs_review",
+        "value": total,
+        "breakdown": by_level,
+        "total": total,
+        "scopes": scopes["scopes"],
+        "evidence": evidence,
+        "note": (
+            "this chart supports three different counts; say which one is "
+            f"meant -- {scopes['scopes']['chairs']} department chairs, "
+            f"{total} positions drawn, {named} people named"),
+    }
+    # Only genuinely ambiguous when the numbers differ. A chart where every
+    # drawn box names one person has one answer and must not be hedged.
+    if named == in_chart == total:
+        out["status"] = "success"
+        out.pop("note", None)
+    return out
 
 
 def _org_evidence(conn) -> List[Dict[str, Any]]:

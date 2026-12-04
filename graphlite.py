@@ -68,12 +68,15 @@ library would add a second in-memory representation of the same rows.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
 from collections import deque
 from typing import Any, Dict, Iterable, List, Optional
 
+
+logger = logging.getLogger(__name__)
 GRAPH_FILENAME = "graph.sqlite3"
 
 # The kind words this corpus puts in front of a locator name. Only these are
@@ -273,6 +276,42 @@ def mid_sentence_words(text: str) -> set:
             norm_key(w) for w, n in standalone.items() if n == 0}
 
 
+# A code: letters, one or two hyphen groups, then one space-or-hyphen and three
+# or four digits. `AI 202`, `PHM-2640`, `BESO-0001`, `MM-HF-0002`.
+#
+# Why this exists at all: `terms_in` matches capitalised WORDS, and a code is
+# not one. Measured on me4.zip before this rule, 0 of 1,415 graph entities
+# contained a digit, so `document_coverage("AI 202")` returned [] on a corpus
+# that names AI 202 on four pages. A code is the single most citable thing a
+# catalogue document holds, and the word-bag could not see any of them.
+#
+# Two separators that must NOT be allowed:
+#   a NEWLINE, because a table row is "UNITS\nAI 101" and that is two cells;
+#   a TAB, because "SUP-005\t45" is a code and a quantity, not one token.
+# Both were measured producing fused false codes before the character class
+# was narrowed to [ \-].
+_CODE = re.compile(
+    r"(?<![\w\-/])([A-Z][A-Z0-9]{1,9}(?:-[A-Z0-9]{1,6}){0,2}[ \-]\d{3,4})(?![\w\-])")
+
+
+def codes_in(text: str) -> Dict[str, int]:
+    """Code-shaped identifiers in a passage, with counts. Keys are norm_keyed.
+
+    Verified against the documents' own totals: the branch directory yields
+    exactly 88 distinct codes (it lists 88 branches) and the curriculum yields
+    exactly 51 (it lists 51 courses). A pattern that matched loosely produced
+    1,866 codes in one workbook, which is a word list, not an index.
+    """
+    found: Dict[str, int] = {}
+    for match in _CODE.finditer(text or ""):
+        code = " ".join(match.group(1).split())
+        key = norm_key(code)
+        if not key:
+            continue
+        found[key] = found.get(key, 0) + 1
+    return found
+
+
 def terms_in(text: str, allow=None) -> Dict[str, int]:
     """Entity-shaped terms in a passage, with counts. Keys are ``norm_key``ed.
 
@@ -383,6 +422,19 @@ def document_entities(doc) -> Dict[str, Dict[str, Any]]:
             if entry["kind"] == "term":
                 entry["mentions"].update(
                     {loc: entry["mentions"].get(loc, 0) + count})
+        # 4. code-shaped identifiers, which are a kind of their own.
+        #
+        # `kind="code"` matters beyond labelling: the keep-rule below drops a
+        # term that appears in only one document, and a code is the thing a
+        # question most often names -- "which documents mention AI 202" is
+        # answered by a code that appears in two. Marking it non-term keeps it
+        # for the same reason a sheet name is kept.
+        for key, count in codes_in(text or "").items():
+            entry = out.setdefault(key, {"name": key, "kind": "code",
+                                         "mentions": {}})
+            entry["mentions"][loc] = entry["mentions"].get(loc, 0) + count
+            if entry["kind"] == "term":
+                entry["kind"] = "code"
     return out
 
 
@@ -394,7 +446,18 @@ def document_entities(doc) -> Dict[str, Dict[str, Any]]:
 EDGE_MIN_WEIGHT = 2
 # How many edges each entity keeps, in each direction. A name that appears on
 # every page touches every other name, and the tail of those pairings is noise.
-EDGE_TOP_K = 25
+#
+# Lowered from 25 to 10 in Phase B, and the number is measured, not chosen.
+# Indexing codes added 3,303 entities -- a catalogue's SKUs, which is the whole
+# point of the change -- and the top-25 budget then spent 37,306 edges on them.
+# Re-applying the cap on this corpus: K=25 -> 37,306 edges / 2.77 MB;
+# K=12 -> 18,210 / 2.01 MB; K=10 -> 15,241 / 1.89 MB; K=8 -> 12,247 / 1.77 MB.
+#
+# K=10 is the largest budget that lands under the 2 MB target. The cost is only
+# in `related` (which is built from edges); `coverage` -- the tool that answers
+# "which documents mention AI 202" -- reads entities and mentions and is
+# unaffected by this number.
+EDGE_TOP_K = 10
 
 
 def write_graph(docs: Iterable, db_path: str,
@@ -529,6 +592,22 @@ def write_graph(docs: Iterable, db_path: str,
         (entity_count,) = conn.execute("SELECT COUNT(*) FROM entities").fetchone()
         (edge_count,) = conn.execute("SELECT COUNT(*) FROM edges").fetchone()
         (mention_count,) = conn.execute("SELECT COUNT(*) FROM mentions").fetchone()
+        # Phase B: give the free pages back.
+        #
+        # The edges are DELETEd and re-INSERTed on every call, and mentions are
+        # deleted per replaced source. SQLite keeps the freed pages in the file
+        # -- measured on me4.zip, 7,943 of 8,509 pages were on the freelist, so
+        # 34.8 MB of "graph" held 1.7 MB of data and 33 MB of holes. That is
+        # where the 34.8 MB came from; it was never the edge count.
+        #
+        # One VACUUM costs 0.02 s on this corpus and took the file from
+        # 34,852,864 to 1,736,704 bytes. It cannot run inside the transaction
+        # that wrote the rows, hence the commit first.
+        conn.commit()
+        try:
+            conn.execute("VACUUM")
+        except sqlite3.OperationalError as exc:  # a lock is not a failure
+            logger.warning("graph VACUUM skipped: %s", exc)
     finally:
         conn.close()
 
