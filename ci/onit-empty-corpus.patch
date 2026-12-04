@@ -1,0 +1,45 @@
+diff --git a/src/mcp/servers/tasks/local/search/mcp_server.py b/src/mcp/servers/tasks/local/search/mcp_server.py
+index 63a5589..4e474e8 100644
+--- a/src/mcp/servers/tasks/local/search/mcp_server.py
++++ b/src/mcp/servers/tasks/local/search/mcp_server.py
+@@ -642,10 +642,37 @@ def _local_search_impl(
+ 
+         indexes = [i for i in (shared_index, session_index) if i is not None and i.chunks]
+         if not indexes:
++            # An empty corpus is an EMPTY PAGE, not an error.
++            #
++            # This returned {"error": ..., "status": "error"} until it was
++            # measured on a CLEARED session -- the state the Clear button
++            # leaves. A model handed an error has nothing to refuse from, so it
++            # answers from its own weights: every absent query ("tuition",
++            # "office hours", "speed of light on Mars") came back as an error
++            # and the agent said "The speed of light is 299,792,458 m/s" with
++            # no tool call and no label.
++            #
++            # The shape below is the one a corpus with no matching chunk
++            # already returns, so the model sees ONE shape for "nothing to
++            # answer from" whether the corpus is empty or merely silent.
++            # `indexed_documents: 0` and `note` say WHICH case it is, so the
++            # reader can tell "you gave me nothing" from "your files do not
++            # say" -- a distinction the model cannot recover on its own.
+             return json.dumps({
+-                "error": "Search index is empty. Run index_documents first, or set "
+-                         "documents_path (or ONIT_DOCUMENTS_PATH) to your corpus.",
+-                "status": "error"
++                "query": query,
++                "method": method,
++                "results": [],
++                "documents": [],
++                "total_results": 0,
++                "total_documents": 0,
++                "total_chunks": 0,
++                "indexed_documents": 0,
++                "budget_chars": _result_budget(),
++                "top_k": 0,
++                "top_k_requested": max(1, min(int(top_k), 20)),
++                "note": "The corpus is empty: no documents are indexed for this "
++                        "session. Nothing can be answered from it.",
++                "status": "success"
+             })
+ 
+         # Query the shared corpus index and the session index, then fuse the

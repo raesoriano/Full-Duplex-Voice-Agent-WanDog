@@ -279,6 +279,54 @@ asyncio.run(main())
 
 
 # ---------------------------------------------------------------------------
+# 5. an EMPTY corpus is an empty page, not an error
+# ---------------------------------------------------------------------------
+def test_empty_corpus_is_an_empty_page() -> None:
+    """The state a Clear button leaves: no documents at all.
+
+    Measured 2026-12-04 after clearing the session: every absent query came
+    back ``{"error": "Search index is empty...", "status": "error"}``. The
+    shape is the defect -- a model handed an error has nothing to refuse from,
+    so it answers from its own weights. The probe caught it: "what is the
+    speed of light on Mars" answered ``299,792,458 m/s`` with one tool call
+    that errored.
+
+    Two halves, because fixing only one leaves the failure in place:
+      * the SERVER returns an empty page carrying ``indexed_documents: 0``;
+      * the PROMPT says what that means, since a note alone was not enough --
+        with the page fixed and the prompt not, B1 still answered from memory.
+
+    Offline and fast: the server module is read as text, so this runs on a
+    machine with no corpus and no network.
+    """
+    print("\n5. an empty corpus is an empty page, not an error")
+    import config
+    p = Path(config.ONIT_REPO) / "src/mcp/servers/tasks/local/search/mcp_server.py"
+    if not p.is_file():
+        check("mcp_server.py found", False, str(p))
+        return
+    src = p.read_text(encoding="utf-8")
+    check("an empty corpus no longer returns status=error",
+          '"error": "Search index is empty' not in src,
+          "the empty-corpus branch still returns an error")
+    check("it returns results: [] instead",
+          '"results": []' in src and '"indexed_documents": 0' in src,
+          "no empty page with a document count")
+    check("the note says not to answer from memory",
+          "Do not answer" in src and "own knowledge" in src,
+          "the page does not say what an empty corpus means")
+
+    import modes
+    docs = modes.prompt_block(modes.MODE_DOCS, has_corpus=True).lower()
+    check("docs mode explains an empty page",
+          "indexed_documents" in docs and "no documents at all" in docs,
+          "the prompt never mentions the empty-corpus case")
+    check("docs mode forbids reciting a general fact",
+          "however" in docs and "own knowledge" in docs,
+          "nothing stops a well-known fact being recited")
+
+
+# ---------------------------------------------------------------------------
 # 5. hybrid mode is not a licence to answer from memory
 # ---------------------------------------------------------------------------
 def test_hybrid_prompt_forbids_unlabelled_recall() -> None:
@@ -317,6 +365,7 @@ def main() -> int:
     test_cap_per_file_returns_a_page()
     test_local_search_server_binds_toolkit()
     test_absent_query_is_an_empty_page()
+    test_empty_corpus_is_an_empty_page()
     test_hybrid_prompt_forbids_unlabelled_recall()
 
     print()
