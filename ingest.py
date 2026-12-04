@@ -63,6 +63,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import datetime
 import json
 import logging
 import mimetypes
@@ -1265,7 +1266,138 @@ def _titled(title: str, body: str) -> str:
     return f"{title}\n{body}"
 
 
-def _grid_rows(sheet) -> list:
+# How many formulas are worth evaluating before the file is called too expensive.
+# The ME4 workbook has 15,013 and evaluates in ~12 s; a 200,000-formula export
+# would not, and an ingest that never finishes is worse than one that reports
+# what it skipped.
+MAX_FORMULAS_TO_EVALUATE = int(
+    os.environ.get("WANDOG_INGEST_MAX_FORMULAS", "60000"))
+
+
+def _workbook_report_date(path: str) -> Optional:
+    """The workbook's own report date, as a date, or None.
+
+    The computed columns are relative to it -- days-to-expiry, expiry status,
+    days of cover. Recomputing against the wall clock would answer a different
+    question every day, and the difference would be invisible in the corpus.
+    """
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except Exception:
+        return None
+    try:
+        for sheet in wb.worksheets:
+            try:
+                sheet.reset_dimensions()
+            except Exception:
+                pass
+            for row in list(sheet.iter_rows(values_only=True))[:30]:
+                cells = list(row)
+                for index, cell in enumerate(cells[:-1]):
+                    label = str(cell or "").strip().lower()
+                    if label not in ("report date", "as of", "as of date"):
+                        continue
+                    text = str(cells[index + 1] or "").strip()
+                    if len(text) >= 10 and text[:4].isdigit():
+                        try:
+                            return datetime.date.fromisoformat(text[:10])
+                        except ValueError:
+                            continue
+    finally:
+        wb.close()
+    return None
+
+
+def _computed_cells(path: str, doc) -> dict:
+    """Evaluate the workbook's formulas into a ``{sheet: {(row, col): value}}``.
+
+    Returns ``{}`` -- an empty overlay, so nothing changes -- when the file has
+    no formulas, when the evaluator is not importable, or when the formula count
+    is past ``MAX_FORMULAS_TO_EVALUATE``. Every one of those is reported rather
+    than silent, because "this workbook's numbers were not calculated" is the
+    single fact that decides whether the corpus can answer anything about it.
+    """
+    try:
+        import xlformula
+    except Exception as exc:                          # noqa: BLE001
+        logger.debug("formula evaluator unavailable: %s", exc)
+        return {}
+
+    report = _workbook_report_date(path)
+    try:
+        book = xlformula.Workbook.from_openpyxl(path, report_date=report)
+    except Exception as exc:                          # noqa: BLE001
+        doc.refusals.append(
+            f"could not read the workbook's formulas ({type(exc).__name__}: "
+            f"{exc}); computed columns will be empty")
+        return {}
+
+    total = 0
+    for cells in book.sheets.values():
+        for value in cells.values():
+            if isinstance(value, str) and value.startswith("="):
+                total += 1
+    if not total:
+        return {}
+    if total > MAX_FORMULAS_TO_EVALUATE:
+        doc.refusals.append(
+            f"{total} formulas, above the {MAX_FORMULAS_TO_EVALUATE} limit, so "
+            f"the computed columns were NOT evaluated and are empty here")
+        return {}
+
+    overlay = {}
+    evaluated = 0
+    for sheet, cells in book.sheets.items():
+        for (row, col), raw in cells.items():
+            if not (isinstance(raw, str) and raw.startswith("=")):
+                continue
+            value = book.value(sheet, row, col)
+            evaluated += 1
+            if isinstance(value, xlformula.Unevaluated):
+                continue
+            overlay.setdefault(sheet, {})[(row, col)] = value
+
+    doc.meta["formulas_total"] = total
+    doc.meta["formulas_evaluated"] = evaluated
+    if report:
+        doc.meta["report_date"] = report.isoformat()
+    if book.circular:
+        doc.refusals.append(
+            f"circular references, so those cells were not calculated: "
+            f"{', '.join(book.circular[:6])}")
+    unresolved = len(book.unresolved)
+    if unresolved:
+        doc.meta["formulas_unevaluated"] = unresolved
+        # A formula the evaluator cannot compute is a fact about the FILE, and
+        # it has to reach the reader as one. Otherwise the cell is simply
+        # absent, which is what "0" looks like.
+        seen = {}
+        for entry in book.unresolved:
+            seen.setdefault(entry["why"], entry)
+        sample = "; ".join(f"{w} (e.g. {e['cell']})"
+                           for w, e in list(seen.items())[:4])
+        doc.refusals.append(
+            f"{unresolved} formula cell(s) could not be calculated and are "
+            f"empty here: {sample}")
+    return overlay
+
+
+def _overlay_value(overlay: dict, row: int, col: int, current):
+    """The computed value for one cell, or what openpyxl read for it.
+
+    A computed value wins only where it exists AND the read value is empty --
+    a cached value is the spreadsheet's own answer and is never second-guessed.
+    """
+    if current not in (None, ""):
+        return current
+    try:
+        return overlay.get((row, col), current)
+    except AttributeError:
+        return current
+
+
+def _grid_rows(sheet, overlay: Optional = None) -> list:
     """A sheet's cells as a list of rows, blanks as ``""``.
 
     ``_extract_xlsx`` reads each sheet twice already -- once with values for
@@ -1288,6 +1420,13 @@ def _grid_rows(sheet) -> list:
     for row_num, row in enumerate(sheet.iter_rows(values_only=True), 1):
         if row_num > MAX_SHEET_ROWS:
             break
+        # The computed values go in HERE as well as into the text blocks. The
+        # table store is what run_sql reads, and it was reading the same empty
+        # cells the text did: SUM(total_qty) was 0.0 against a truth of 77,609
+        # long after the text corpus had the right number.
+        if overlay:
+            row = [_overlay_value(overlay, row_num, index, value)
+                   for index, value in enumerate(row, 1)]
         # ``None`` is kept as ``None``, not turned into ``""``. The two mean
         # different things to SQL: a NULL column sums to NULL and fails every
         # comparison visibly, while an empty-string column sums to 0.0 and
@@ -1381,6 +1520,35 @@ def _unevaluated_columns(path: str, doc) -> list:
     finally:
         wb.close()
     return out
+
+
+def _column_still_blank(entry: dict, doc) -> bool:
+    """True when a column the formula check flagged is blank even after
+    evaluation, so the warning is still true.
+
+    The check reads the FILE, which knows only what was saved; the overlay knows
+    what was computed. A column is worth warning about only when both agree it
+    is empty -- otherwise the note tells the reader not to trust data the corpus
+    does hold.
+    """
+    sheet = entry.get("sheet")
+    index = entry.get("index")
+    if index is None:
+        letter = entry.get("column") or ""
+        index = _column_index(letter) if letter else None
+    if index is None:
+        return True
+    for grid in doc.meta.get("grids") or []:
+        if grid.get("sheet") != sheet:
+            continue
+        for row in grid.get("rows") or []:
+            if index - 1 < len(row):
+                value = row[index - 1]
+                if value not in (None, "") and not (
+                        isinstance(value, str) and not value.strip()):
+                    return False
+        return True
+    return True
 
 
 def _column_index(letter: str) -> Optional[int]:
@@ -1555,6 +1723,20 @@ def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
     """
     import openpyxl
 
+    # EVALUATE FIRST. `data_only=True` reads the value the spreadsheet program
+    # last SAVED, and a workbook written by a script carries the formula with an
+    # empty value element. Measured on me4.zip: 15,149 formulas and ZERO cached
+    # values, so nine computed columns of the 7-11 Inventory sheet were NULL --
+    # total_qty, stock_value, item_status, days_to_expiry, expiry_status,
+    # supplier_name, days_of_cover, gross_margin, profit_per_unit. The workbook
+    # looked complete and answered nothing: SUM(total_qty) was NULL against a
+    # truth of 77,609.
+    #
+    # `computed` is a {sheet: {(row, col): value}} overlay, and it wins wherever
+    # it has a number. It is built once per file, and an empty overlay (no
+    # formulas, or a workbook whose formulas are all cached) costs nothing.
+    computed = _computed_cells(path, doc)
+
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     produced = {}
     try:
@@ -1565,12 +1747,16 @@ def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
                 sheet.reset_dimensions()
             except Exception:
                 pass
+            overlay = computed.get(sheet.title) or {}
             numbered = []
             capped = False
             for row_num, row in enumerate(sheet.iter_rows(values_only=True), 1):
                 if row_num > MAX_SHEET_ROWS:
                     capped = True
                     break
+                if overlay:
+                    row = [_overlay_value(overlay, row_num, index, value)
+                           for index, value in enumerate(row, 1)]
                 cells = [_cell(c) for c in row]
                 if any(cells):
                     numbered.append((row_num, "\t".join(cells)))
@@ -1586,7 +1772,7 @@ def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
             # rows are re-read here from the same sheet object -- one extra
             # pass over data already in memory, no second open of the file.
             if numbered:
-                grid_rows = _grid_rows(sheet)
+                grid_rows = _grid_rows(sheet, overlay)
                 if grid_rows:
                     doc.meta.setdefault("grids", []).append(
                         {"sheet": sheet.title, "rows": grid_rows})
@@ -1649,7 +1835,12 @@ def _extract_xlsx(doc: Document, path: str, _want_images: bool) -> None:
     #
     # So: widen it to every sheet, and report per COLUMN, naming the header so
     # the sentence is usable without a lookup.
-    doc.meta["unevaluated"] = _unevaluated_columns(path, doc)
+    # Only the columns that are STILL blank. Once the evaluator has computed a
+    # column there is nothing to warn about, and a warning that lists nine
+    # columns the corpus actually holds is worse than none: it tells the reader
+    # not to trust data that is correct.
+    doc.meta["unevaluated"] = [c for c in _unevaluated_columns(path, doc)
+                               if _column_still_blank(c, doc)]
     for note in _unevaluated_notes(doc.meta["unevaluated"]):
         doc.refusals.append(note)
     future = _future_dated_note(path, doc)

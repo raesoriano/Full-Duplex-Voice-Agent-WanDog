@@ -431,10 +431,25 @@ def test_xlsx_unevaluated_formulas_are_reported() -> None:
         check("the data sheet still parses",
               any(loc.startswith("sheet Data") for loc, _t in doc.blocks),
               [loc for loc, _t in doc.blocks])
-        refusal = " ".join(doc.refusals)
-        check("the unevaluated sheet is named", "Calc" in refusal, doc.refusals)
-        check("the reason a person can act on is given",
-              "no cached value" in refusal, doc.refusals)
+        # The sheet is now CALCULATED rather than reported as unreadable.
+        #
+        # This used to assert a refusal naming "Calc" and the phrase "no cached
+        # value" -- which was the right answer while the ingest could only read
+        # what was saved. It is the wrong answer now: `=Data!B1*{i}` over
+        # B1=0.001 is 0.001, 0.002, 0.003, and handing the reader a warning
+        # instead of three numbers is the failure, not the fix.
+        #
+        # So the assertion is the stronger one: the computed values are IN the
+        # corpus. A workbook whose formulas evaluate must not be reported as
+        # partly read.
+        body = "\n".join(text for _loc, text in doc.blocks)
+        check("the formula sheet is read, not refused",
+              any(loc.startswith("sheet Calc") for loc, _t in doc.blocks),
+              [loc for loc, _t in doc.blocks])
+        check("its computed values are in the corpus",
+              all(v in body for v in ("0.001", "0.002", "0.003")), body[:400])
+        check("and it is not reported as unreadable",
+              "no cached value" not in " ".join(doc.refusals), doc.refusals)
 
 
 # ---------------------------------------------------------------------------
