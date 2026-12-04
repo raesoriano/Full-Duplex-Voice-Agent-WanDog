@@ -206,6 +206,24 @@ The service names this exact command in its error message if the directory is mi
    .venv/bin/python agent.py
    ```
 
+### Sessions: what survives a restart
+
+One run is one **session folder** under `wandog-sessions/`, beside the checkout.
+It holds the uploads, the parsed `.md` of each document, `tables.sqlite3`,
+`graph.sqlite3`, the extracted images and the search index — all in
+`work/uploads/`.
+
+Launching the agent again **continues** the last session: the files are still
+there, the model is told what the corpus holds, and the last 20 turns are
+replayed into its context. Use the flag only when you want a clean slate:
+
+```bash
+.venv/bin/python agent.py --restart-session   # fresh folder, empty corpus
+```
+
+The previous session is not deleted — it stays on disk with its files. See
+[docs/SESSION-PERSISTENCE.md](docs/SESSION-PERSISTENCE.md).
+
 ## 🧪 Tests
 
 Run the suite with the venv interpreter; every file is standalone (`python test_x.py`).

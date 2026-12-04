@@ -50,6 +50,7 @@ class _Args:
         self.no_caption: bool = False
         self.caption_uploads: bool = False
         self.tools: bool = False
+        self.restart_session: bool = False
 
 
 def _early_cli(argv: list[str] | None = None) -> _Args:
@@ -102,6 +103,20 @@ def _early_cli(argv: list[str] | None = None) -> _Args:
                              "uses. On when the images ARE the content.")
     parser.add_argument("--tools", action="store_true",
                         help="doctor only: spawn the MCP servers to count tools")
+    # The flag ``session.wants_restart()`` already scans for. It was documented
+    # in session.py and honoured by ``activate()``, but never declared here, so
+    # ``agent.py --restart-session`` died in argparse with exit 2 before a
+    # session could be resolved -- the one flag that decides WHICH session the
+    # process is could not be typed. Declaring it changes no behaviour: the
+    # scan in session.py still does the work, at ``import config`` time, which
+    # is before this parse even runs. It is here so the flag is accepted and
+    # listed in --help rather than being an unparseable error.
+    parser.add_argument("--restart-session", dest="restart_session",
+                        action="store_true",
+                        help="start a FRESH session: new folder, empty corpus, "
+                             "no replayed conversation. Without it the agent "
+                             "continues the last session, with its uploads and "
+                             "parsed files still loaded")
     ns = parser.parse_args(argv)
 
     args.command = ns.command
@@ -110,6 +125,7 @@ def _early_cli(argv: list[str] | None = None) -> _Args:
     args.no_caption = ns.no_caption
     args.caption_uploads = ns.caption_uploads
     args.tools = ns.tools
+    args.restart_session = ns.restart_session
 
     # --mode must reach config.py's import-time read. This happens BEFORE the
     # doctor branch below, so `agent.py --mode docs doctor` reports the mode it
@@ -117,6 +133,26 @@ def _early_cli(argv: list[str] | None = None) -> _Args:
     # one on the command line is worse than no report.
     if args.mode:
         os.environ["WANDOG_MODE"] = args.mode
+
+    # ``doctor`` must not touch the session.
+    #
+    # ``import config`` calls ``session.activate()``, which MINTS a session when
+    # ``--restart-session`` is on the command line -- and ``doctor`` is the one
+    # subcommand that only inspects. Measured: ``agent.py doctor
+    # --restart-session`` created an empty session folder and moved ``.current``
+    # to it, so the next real launch would have continued an empty session and
+    # the user's actual corpus would have looked lost. That is this session's
+    # whole bug, caused by the command that is supposed to diagnose it.
+    #
+    # ``WANDOG_DASHBOARD_LOG`` is what ``activate()`` treats as "already
+    # resolved, do not mint" -- so doctor is pointed at a scratch path that is
+    # never written, and no pointer moves. Set BEFORE config is imported, which
+    # is below.
+    if ns.command == "doctor" and args.restart_session:
+        os.environ.setdefault(
+            "WANDOG_DASHBOARD_LOG",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         ".doctor-events.jsonl"))
 
     # --ingest-dir is handed to ingest.py in run(), not here. Doing it at import
     # time would make every `import agent` in the test suite ingest a folder --
@@ -163,6 +199,7 @@ from loguru import logger
 import json
 
 import config
+import corpus
 import ingest_worker
 import llm
 import mcp_bridge
@@ -848,6 +885,118 @@ class IngestNoticeTap(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
+class CorpusBriefingTap(FrameProcessor):
+    """Tell the model what the session's corpus actually holds.
+
+    The failure this closes
+    -----------------------
+    Files already survived a restart: ``session.activate()`` continues the same
+    folder unless ``--restart-session`` is given, so ``me4.zip``, its six parsed
+    ``.md`` files, ``tables.sqlite3`` (17 tables, 3,431 rows) and
+    ``graph.sqlite3`` (1,415 entities) were all still on disk when the agent
+    started again.
+
+    What was missing was any statement of that fact. The prompt described the
+    TOOLS and never the corpus, and ``context_kwargs = {"messages": []}``
+    started every launch empty. So the model sat in front of structured data it
+    had no reason to look for, and answered from whichever markdown a search
+    happened to return -- the reported "counting is wrong and it is probably
+    hallucinating". The databases were not missing. Nothing had pointed at them.
+
+    Why a message and not the system prompt
+    ---------------------------------------
+    Same reasoning as ``IngestNoticeTap``, for a different reason. The prompt is
+    composed once and only the clock is refreshed in it; the corpus changes
+    every time an ingest finishes. A message can be replaced on the turn it
+    changes and removed when it does not apply.
+
+    Why refreshed on a SIGNATURE
+    ----------------------------
+    ``corpus.manifest()`` costs ~2 ms on the ME4 corpus, so re-reading it every
+    turn is affordable. Re-rendering the string every turn is not free in a
+    different currency: a message whose text changes each turn is a message the
+    provider's prefix cache misses on. So the manifest is re-read each turn and
+    the message is rebuilt only when the corpus signature moves (a file added,
+    a database rewritten). Between ingests the same dict object is re-inserted,
+    which is also what makes identity removal exact.
+
+    Removal is by IDENTITY, as in ``IngestNoticeTap``: the briefing is removed
+    before it is re-added, so a corpus that empties leaves no stale "6 documents
+    are loaded" behind.
+    """
+
+    def __init__(self, corpus_dir_fn, continued: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        # A callable, not a path: the corpus directory is fixed per process but
+        # a test can point it elsewhere after import.
+        self._corpus_dir_fn = corpus_dir_fn
+        # Whether this launch continued an earlier session. Fixed for the life
+        # of the process, so it is a constructor argument rather than a per-turn
+        # probe -- and it is what keeps the briefing from telling a
+        # --restart-session run that its files "survived" when they did not.
+        self._continued = bool(continued)
+        self._inserted = None
+        self._signature: str | None = None
+        self._text = ""
+        self._last_manifest = None
+
+    def _build(self) -> str:
+        try:
+            d = self._corpus_dir_fn()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("corpus dir unavailable: %s", exc)
+            return ""
+        try:
+            sig = corpus.signature(d)
+            if sig == self._signature and self._text:
+                return self._text
+            m = corpus.manifest(d)
+            self._last_manifest = m
+            self._text = corpus.briefing(m, continued=self._continued)
+            self._signature = sig
+            logger.info(" corpus briefing: {} document(s), {} table(s), "
+                        "{} entit(ies)",
+                        len(m.get("documents") or []),
+                        len((m.get("tables") or {}).get("tables") or []),
+                        (m.get("graph") or {}).get("entities", 0))
+            return self._text
+        except Exception as exc:  # noqa: BLE001 -- a briefing is an improvement
+            logger.debug("could not build corpus briefing: %s", exc)
+            return ""
+
+    def _strip(self, context) -> None:
+        if self._inserted is None:
+            return
+        try:
+            messages = context.get_messages()
+            context.set_messages([m for m in messages if m is not self._inserted])
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("could not remove corpus briefing: %s", exc)
+        self._inserted = None
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+            return
+
+        context = frame.context
+        self._strip(context)
+
+        text = self._build()
+        if text:
+            message = {"role": "system", "content": text}
+            try:
+                context.add_message(message)
+                self._inserted = message
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("could not add corpus briefing: %s", exc)
+                self._inserted = None
+
+        await self.push_frame(frame, direction)
+
+
 class ClockedLLMService(OpenAILLMService):
     """An OpenAI-compatible LLM service that re-reads the clock per inference.
 
@@ -1148,6 +1297,36 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
     if mode_state is None:
         mode_state = modes.ModeState()
 
+    # Where this session's corpus lives -- the folder holding the upload, the
+    # parsed markdown, tables.sqlite3 and graph.sqlite3. One definition, used by
+    # the corpus briefing and by the has_corpus test below, so the two cannot
+    # disagree about whether the session has documents.
+    def _corpus_dir() -> str:
+        return (config.MCP_DOCUMENTS_PATH
+                or (str(config.SESSION_WORK_DIR / "uploads")
+                    if config.SESSION_WORK_DIR is not None else ""))
+
+    def _continued_session() -> bool:
+        """Did this launch pick up a session that already had content?
+
+        Not "is a session folder set" -- ``activate()`` MINTS one when there is
+        none, so that is true either way. The honest test is whether the folder
+        predates this process: a fresh ``--restart-session`` creates it at
+        startup, and a continued run opens one that has been on disk. Comparing
+        mtimes rather than counting turns keeps it true for a session that was
+        created but never spoken to, which is still a continuation of its
+        uploads if any landed.
+        """
+        if getattr(_ARGS, "restart_session", False):
+            return False
+        if config.SESSION_DIR is None:
+            return False
+        try:
+            started = getattr(config, "SESSION_STARTED_AT", 0.0) or 0.0
+            return os.stat(config.SESSION_DIR / "meta.json").st_mtime < started
+        except OSError:
+            return False
+
     # --- Audio transport (mic + speaker) -----------------------------------
     # ``transports`` lets a test inject a transport pair (see test_pipeline_asr.py)
     # so the whole chain -- VAD, streaming ASR, aggregators, LLM -- can be
@@ -1247,12 +1426,24 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
     # §5/§6: the mode's instruction block. Enforcement is the tool filter below;
     # this is how the model knows what to DO with the constraint once the web
     # tools are gone -- cite the locator, refuse when the corpus is silent.
-    has_corpus = bool(config.MCP_DOCUMENTS_PATH and os.path.isdir(config.MCP_DOCUMENTS_PATH))
-    if not has_corpus and config.SESSION_WORK_DIR is not None:
-        has_corpus = os.path.isdir(str(config.SESSION_WORK_DIR / "uploads"))
+    # Whether the session actually HAS documents, not merely a corpus folder.
+    #
+    # This was ``os.path.isdir(MCP_DOCUMENTS_PATH)``, and the folder is created
+    # for every session -- it holds ``.local_search/`` and nothing else until
+    # something is ingested. So a session with zero documents was told "the user
+    # gave you documents, answer only from them, cite the locator, refuse when
+    # the corpus is silent", which is an instruction to refuse every question
+    # and an invitation to describe a corpus that is not there. The manifest is
+    # the honest test: it reads the folder and reports what is in it.
+    has_corpus = not corpus.manifest(_corpus_dir()).get("empty", True)
     mode_block = modes.prompt_block(mode_state.mode, has_corpus=has_corpus)
     if mode_block:
         system_prompt = (system_prompt + "\n\n" + mode_block).strip()
+    elif not has_corpus and modes.normalise(mode_state.mode) != modes.MODE_OPEN:
+        # Said out loud rather than silently downgraded: a docs-mode launch on
+        # an empty corpus is a launch mistake, and the operator should see it.
+        logger.info("  Corpus: empty -- the %s instruction block is withheld "
+                    "until a document is ingested", mode_state.mode)
     llm_settings: dict = dict(
         model=config.LLM_MODEL,
         system_instruction=system_prompt,
@@ -1403,7 +1594,30 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
     # Pipecat warns about exactly this and calls the context copy deprecated.
     # It also made the clock unfixable: the stale copy in the context would
     # have shadowed any refresh of the settings one.
-    context_kwargs = {"messages": []}
+    # A continued session continues its CONVERSATION, not just its files.
+    #
+    # ``session.replay_messages()`` existed and was called from exactly one
+    # place -- a test. So every launch began with an empty context while the
+    # event log beside it held the last twenty turns: the model was handed a
+    # corpus it had never discussed and a person who had already asked three
+    # questions got a stranger. ``read_turns`` stops at the most recent
+    # ``cleared`` event, so pressing Clear still means what it says.
+    #
+    # Not replayed: tool calls and results. They are not cleanly rebuildable as
+    # messages, and a replayed tool result is evidence for a turn that has
+    # already been answered -- the next question would be verified against it.
+    # See the note on ``session._REPLAY_KINDS``.
+    replay = []
+    if config.SESSION_ID and not getattr(_ARGS, "restart_session", False):
+        try:
+            import session as _session
+            replay = _session.replay_messages(config.SESSION_ID)
+        except Exception as exc:  # noqa: BLE001 -- history is an improvement
+            logger.debug("could not replay session turns: %s", exc)
+    if replay:
+        logger.info("  Hist: replaying {} turn(s) from this session", len(replay))
+
+    context_kwargs = {"messages": replay}
     if bridge is not None and bridge.tools:
         # §5 of the plan: docs mode must not merely discourage the web, it must
         # remove it. Dropping the 'net' server in config.py takes `search` and
@@ -1506,6 +1720,16 @@ def build_pipeline(api_key: str, bridge: "mcp_bridge.ToolBridgeProcessor | None"
     # Between the aggregator and the LLM, so the notice lands in a context that
     # already holds the user's question and is gone before the next turn.
     # See IngestNoticeTap for why it cannot sit further upstream or down.
+    # What the corpus HOLDS, not just what it can be asked. Placed BEFORE the
+    # ingest notice, so the stable facts (what is loaded) sit further from the
+    # turn than the transient one ("still reading that file"). Both are removed
+    # and re-added per turn by identity, so this is the order the model reads.
+    #
+    # The order also keeps IngestNoticeTap adjacent to the LLM, which
+    # test_upload_fix.py asserts and is the right shape: a notice about a file
+    # being read right now is the thing most likely to be misread as an answer,
+    # so it belongs nearest the question.
+    stages.append(CorpusBriefingTap(_corpus_dir, continued=_continued_session()))
     stages.append(IngestNoticeTap(
         ingest_worker_instance,
         recent_secs=config.INGEST_NOTICE_RECENT_SECS,

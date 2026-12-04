@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import session
@@ -46,6 +47,11 @@ import session
 SESSION_DIR = session.activate()
 SESSION_ID = SESSION_DIR.name if SESSION_DIR is not None else ""
 SESSION_WORK_DIR = (SESSION_DIR / "work") if SESSION_DIR is not None else None
+# When this process resolved its session. Used to tell a CONTINUED session from
+# one this launch just minted: ``activate()`` creates a folder when there is
+# none, so "the folder exists" says nothing, but "the folder is older than this
+# process" does. See ``agent._continued_session``.
+SESSION_STARTED_AT = time.time()
 
 # ---------------------------------------------------------------------------
 # Paths
