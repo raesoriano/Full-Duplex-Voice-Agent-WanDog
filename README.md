@@ -832,12 +832,12 @@ The mic is blue while the agent is accepting audio and monochrome while muted.
 `chromium --screenshot` captures Streamlit's blank shell instead).
 
 ## 📚 References
-- **Agent harness:** [OnIt](https://github.com/sibyl-oracles/OnIt) by Rowel Atienza — the
+- **Agent harness:** [OnIt](https://github.com/sibyl-oracles/OnIt), by Rowel Atienza — the
   MCP servers, the document index and the retrieval toolkit that WanDog drives
-- **Retrieval design:** [Mistral Search Toolkit](https://mistral.ai/news/search-toolkit/) —
+- **Retrieval design:** [Mistral Search Toolkit](https://mistral.ai/news/search-toolkit/),
   the parse → chunk → BM25/dense/hybrid pipeline OnIt's `toolkit.py` follows
 - **Framework:** [Pipecat](https://github.com/pipecat-ai/pipecat)
 - **TTS:** [Piper](https://github.com/rhasspy/piper)
 - **VAD:** [Silero VAD](https://github.com/snakers4/silero-vad)
-- **Internal Docs:** `WanDog-Notes.md` (development log), `docs/SESSION-PERSISTENCE.md`,
+- **Internal docs:** `WanDog-Notes.md` (development log), `docs/SESSION-PERSISTENCE.md`,
   `docs/ME4-ZIP-REBUILD-PLAN.md`, `ci/README.md` (why the OnIt patches exist)
