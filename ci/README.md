@@ -111,13 +111,47 @@ answered from memory.
 
 `test_refusal_not_invention.py` asserts both halves offline.
 
+## `onit-page-cap.patch` -- the page cap holds, and displacement cannot break it
+
+Applied **fourth**, after `onit-empty-corpus.patch`, to the same `11a70a2`
+checkout. One helper and one guard in `local/search/toolkit.py`.
+
+`MAX_CHUNKS_PER_FILE` exists for one measured failure: a corpus README that
+catalogues every file mentions every topic in a hundred chunks, so it took
+nearly the whole page and the document holding the answer sat below the fold.
+
+The cap counts correctly, but `_displace_weaker` -- added so a weak match from
+an unrelated file cannot outrank the right page of the right file -- let a
+capped-out chunk take a slot **the cap had not granted**:
+
+    items = [(a.pdf, 10.0), (a.pdf, 9.0), (a.pdf, 8.5), (b.pdf, 3.0)]
+    cap_per_file(items, 3)   ->  a, a, a     (should be a, a, b)
+
+That cannot be right, and the reason is worth stating: a dominant document's
+chunks are *always* the higher-scoring ones -- that is what makes it dominant
+-- so "a stronger deferred chunk may displace a weaker one" reinstates exactly
+the behaviour the cap was added to stop. Displacement still earns its place: it
+decides **which** chunks survive when the cap allows a slot. It just cannot
+create one.
+
+The guard skips a candidate whose document already holds its share
+(`_count_from(kept, cand_path, file_of) >= MAX_CHUNKS_PER_FILE`), leaving the
+swap loop otherwise untouched. `test_retrieval.py::test_cap_displacement`
+asserts all four cases; the fix is the same one in local OnIt `bf9d568`, which
+is not pushed upstream.
+
 ## When this file can be deleted
 
-Once the locator work is committed to OnIt upstream:
+Once **all four** patches' work is committed to OnIt upstream:
 
 1. bump `ONIT_COMMIT` to that commit,
 2. delete the "apply the patch" step from the workflow,
 3. delete this directory.
+
+They are four separate pieces of work and may land separately, so the honest
+version of this is per patch: the day `onit-page-cap` lands upstream, delete
+its two `git apply` lines and keep the rest. Until then each is the only way CI
+can test retrieval against the checkout this laptop actually runs.
 
 Until then it is the only way CI can test retrieval without testing a checkout
 that is not what this laptop runs.

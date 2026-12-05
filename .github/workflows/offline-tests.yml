@@ -77,16 +77,16 @@ name: offline-tests
 # step under a continue-on-error job still marks the job failed.
 # ---------------------------------------------------------------------------
 
-# The trigger names ONE branch, and that is deliberate. `main` now carries ME4
-# (it was fast-forwarded from the old `ME4` branch on 2026-12-02, when the
-# pre-ME4 tip became `ME3`). Listing both `main` and `ME4` as before would have
-# double-run every push to main -- once per name -- for a branch that no longer
-# exists.
+# The trigger names the branches that exist, and that is deliberate. The
+# comment here used to describe naming ONE branch and then name none: the
+# `branches:` keys were left empty when the stale branch list was cleared on
+# 2026-12-05, and empty means "every branch". `main` carries ME4;
+# `ME4-mic-speak` is the only side branch.
 on:
   push:
-    branches: [main]
+    branches: [main, ME4-mic-speak]
   pull_request:
-    branches: [main]
+    branches: [main, ME4-mic-speak]
   workflow_dispatch:
 
 env:
@@ -157,6 +157,14 @@ jobs:
           # same reason: it touches the same file the previous two do.
           git apply --check "$GITHUB_WORKSPACE/ci/onit-empty-corpus.patch"
           git apply "$GITHUB_WORKSPACE/ci/onit-empty-corpus.patch"
+          # The per-file page cap. Fourth, same reason as the others: this work
+          # is not in a public OnIt commit, and test_retrieval.py asserts it.
+          # Without this, _displace_weaker lets a capped-out chunk from a
+          # dominant document take a slot the cap did not grant, so a page that
+          # should read a,a,b reads a,a,a -- the exact behaviour the cap was
+          # added to stop.
+          git apply --check "$GITHUB_WORKSPACE/ci/onit-page-cap.patch"
+          git apply "$GITHUB_WORKSPACE/ci/onit-page-cap.patch"
           python -m venv .venv
           ./.venv/bin/python -m pip install --upgrade pip
           ./.venv/bin/python -m pip install -e .
@@ -166,7 +174,23 @@ jobs:
         # Printed before the suite so a failure below can be read against it.
         run: python doctor.py || true
 
+      - name: Unpack the ME4 sample set
+        # Three suites (test_phase0_dedupe, test_phase123, test_captions) read
+        # the sample workbook, deck and PDF. The 5 MB zip is what the repo
+        # tracks; the extracted folder is not. Without this step they fail on
+        # "sample workbook present", which says nothing about the code --
+        # exactly the red-for-the-wrong-reason failure the header above is
+        # about. The zip's own top-level entry is me4_sample_data/, so
+        # extracting into the workspace produces the path the suites probe
+        # (HERE / "me4_sample_data"), and ME4_SAMPLE_DIR names it outright for
+        # the suites that prefer it.
+        run: |
+          python -c "import zipfile; zipfile.ZipFile('me4_sample_data.zip').extractall('.')"
+          test -f "me4_sample_data/RF Q1.xlsx"
+
       - name: Run the offline suite
+        env:
+          ME4_SAMPLE_DIR: ${{ github.workspace }}/me4_sample_data
         run: python -m pytest -m "not hardware and not network" -q
 
   qa-report:

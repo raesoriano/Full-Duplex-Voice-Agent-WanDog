@@ -1,0 +1,41 @@
+diff --git a/src/mcp/servers/tasks/local/search/toolkit.py b/src/mcp/servers/tasks/local/search/toolkit.py
+index cd18ab5..38ab79e 100644
+--- a/src/mcp/servers/tasks/local/search/toolkit.py
++++ b/src/mcp/servers/tasks/local/search/toolkit.py
+@@ -227,6 +227,20 @@ def _score_of(item) -> float:
+         return 0.0
+ 
+ 
++def _count_from(items, path, file_of) -> int:
++    """How many of ``items`` come from ``path``.
++
++    A plain loop rather than a Counter or a comprehension: the page is at most
++    MAX_TOP_K items, so the cost is nil, and the caller reads as the sentence
++    it is -- "how many of the page is this document".
++    """
++    n = 0
++    for item in items:
++        if file_of(item) == path:
++            n += 1
++    return n
++
++
+ def _displace_weaker(kept, overflow, file_of):
+     """Swap a capped-but-stronger chunk in for a weaker one from another file.
+ 
+@@ -261,6 +275,15 @@ def _displace_weaker(kept, overflow, file_of):
+     for candidate in overflow:
+         cand_path = file_of(candidate)
+         cand_score = _score_of(candidate)
++        # The cap grants a document its share and no more. A deferred chunk
++        # may only take a slot another document already holds -- it must not
++        # create one the cap did not grant. Without this, a dominant document
++        # reclaims the page: the chunks it loses to the cap are always the
++        # higher-scoring ones, which is exactly what made it dominant, so
++        # "a stronger chunk may displace a weaker one" reinstates the bug
++        # MAX_CHUNKS_PER_FILE was added to stop.
++        if _count_from(kept, cand_path, file_of) >= MAX_CHUNKS_PER_FILE:
++            continue
+         weakest = None
+         for item in kept:
+             if file_of(item) == cand_path:

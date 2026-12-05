@@ -12,3 +12,8 @@ models/
 # holds live API keys and must never be committed.
 secrets.yaml
 secrets.yml
+
+# The ME4 sample set, unpacked. The repo tracks the 5 MB zip; the folder is
+# derived from it (CI unpacks it before the offline suite, and so does anyone
+# running the phase suites locally), so it must not be committed as well.
+me4_sample_data/
