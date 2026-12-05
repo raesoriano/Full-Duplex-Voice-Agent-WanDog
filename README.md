@@ -65,20 +65,24 @@ WanDog is built on the **Pipecat** framework, utilizing a linear pipeline that t
 `Mic` $\rightarrow$ `VAD (Silero ONNX)` $\rightarrow$ `ASR (streaming zipformer + whisper final pass)` $\rightarrow$ `LLM (+ OnIt tools)` $\rightarrow$ `TTS (Piper)` $\rightarrow$ `Speaker`
 
 The LLM is any OpenAI-compatible endpoint (`ONIT_LLM_BASE_URL`, `ONIT_LLM_MODEL`;
-defaults to Ollama cloud with `gemma4:31b-cloud`), so a DGX running vLLM, Ollama,
-or OpenRouter all work without a code change. OnIt is not the model — it is the
-harness that gives the model its tools, and it sits beside the LLM rather than
-in the audio path.
+defaults to Ollama cloud with `gemma4:31b-cloud`), so a DGX running vLLM, Ollama
+and OpenRouter all work without a code change. OnIt is not the model: it is the
+harness that gives the model its tools, and it sits beside the LLM rather than in
+the audio path.
 
-- **VAD (Voice Activity Detection):** Uses `SileroVADAnalyzer` (ONNX runtime) to detect speech without requiring heavy PyTorch dependencies.
+- **VAD (Voice Activity Detection):** `SileroVADAnalyzer` over ONNX runtime, so no
+  PyTorch is needed to decide that someone is talking.
 - **ASR (Speech-to-Text):** Streams by default, so text appears while you are
   still talking. See the Streaming ASR section below.
-- **LLM:** Connects to an OpenAI-compatible endpoint (typically a DGX cluster running vLLM) using `OpenAILLMService`.
+- **LLM:** `ClockedLLMService`, an `OpenAILLMService` that re-reads the clock on
+  every inference.
 - **TTS (Text-to-Speech):** Uses **Piper** with the **`en_US-ryan-medium`**
   voice, a fast local neural TTS that generates high-quality speech in
   real-time on CPU. The 61 MB ONNX model and its `.onnx.json` config are
   fetched into `~/.piper` on first use.
-- **Barge-in:** Implemented via `LLMUserAggregator` and `VADUserTurnStartStrategy`. When the VAD detects the user speaking while the bot is talking, an `InterruptionFrame` is broadcast to immediately silence the TTS.
+- **Barge-in:** `LLMUserAggregator` plus `VADUserTurnStartStrategy`. When the VAD
+  hears the user while the bot is talking, an `InterruptionFrame` is broadcast and
+  the TTS stops mid-word.
 
 ## 📥 The document pipeline
 
