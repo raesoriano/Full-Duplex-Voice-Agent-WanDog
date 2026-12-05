@@ -1,6 +1,8 @@
 # ME4-zip rebuild: from a word-bag to a typed source of truth
 
-**Branch:** `ME4-zip-rebuild` (from `ME4-zip-actual` = `2f75fee1`)
+**Branch:** `ME4-zip-rebuild` (from `ME4-zip-actual` = `2f75fee1`) — this work
+is now on `main` as of 2026-12-05; the branch name is kept here because the
+document describes the rebuild as it was done.
 **Status:** ALL SIX PHASES (A–F) ARE IMPLEMENTED AND PASSING.
 `test_me4_relations.py` = **73 assertions, 0 failed**. See §7 for what each
 phase actually turned out to be, including two places the plan's own diagnosis

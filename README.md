@@ -6,7 +6,7 @@ WanDog is a local, full-duplex voice command agent designed to run on resource-c
 > appear while you speak, the turn closes ~0.9 s after you stop, and the reply is
 > about the question just asked. Uploads survive a restart, are parsed into a
 > searchable corpus plus two SQLite databases, and the model is told what they
-> hold before it answers. Branch `ME4-zip-rebuild`.
+> hold before it answers. Branch `main`.
 
 ## 🙋 OnIt — the agent harness underneath
 

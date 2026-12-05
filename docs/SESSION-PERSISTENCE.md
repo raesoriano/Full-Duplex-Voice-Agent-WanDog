@@ -1,6 +1,6 @@
 # Session persistence — uploads and parsed files across a restart
 
-Status: **implemented** on `ME4-zip-rebuild`. Tests: `test_session_persistence.py`
+Status: **implemented** on `main`. Tests: `test_session_persistence.py`
 (46 assertions), `test_session_pipeline.py` (9), `test_session_ingest_e2e.py` (20).
 
 ## What was asked
