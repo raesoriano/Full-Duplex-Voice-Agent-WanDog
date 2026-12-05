@@ -231,13 +231,13 @@ Two frame processors exist purely to put facts in the context that the model
 cannot otherwise know, and both are removed and re-added by identity each turn
 so nothing accumulates:
 
-- **`CorpusBriefingTap`** reads `corpus.manifest()` from disk every turn (~2 ms
-  for this corpus) and inserts a briefing at **index 0** — first, before any
+- **`CorpusBriefingTap`** puts a briefing at **index 0** — first, ahead of any
   history. It says how many documents are loaded, how many tables and rows, how
   many entities, and that the databases are the source of truth for numbers. On
   a continued session it also says plainly that earlier "I have no documents"
-  turns are out of date. `corpus.signature()` keeps it from being rebuilt when
-  nothing changed.
+  turns are out of date. `corpus.signature()` (name, size, mtime of every file in
+  the corpus) is checked each turn; `corpus.manifest()` is re-read only when that
+  moves, which is ~2 ms when it does.
 - **`IngestNoticeTap`** says a file is *being read right now* — name, seconds
   elapsed, stage — and for a few minutes after it finishes, that it is indexed
   and searchable.
