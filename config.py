@@ -79,13 +79,32 @@ PIPER_VOICE = os.environ.get("WANDOG_PIPER_VOICE", "en_US-ryan-medium")
 INPUT_SAMPLE_RATE = int(os.environ.get("WANDOG_IN_RATE", 48000))
 OUTPUT_SAMPLE_RATE = int(os.environ.get("WANDOG_OUT_RATE", 48000))
 
-# PyAudio device indices. Pinned by default to the two USB devices on the Pi:
-#   index 0 = "USB PnP Audio Device"   (hw:2,0) -- the MIC (verified: it is the
-#              card that actually returns audio on capture)
-#   index 1 = "USB Composite Device"   (hw:3,0) -- the SPEAKER (playback)
-# Override with WANDOG_IN_DEVICE / WANDOG_OUT_DEVICE (an empty string means
-# "use the system default" instead of a pinned index).
-def _device_index(env: str, default: int) -> int | None:
+# PyAudio device indices.
+#
+# These used to be hard-coded to 0 (mic) and 1 (speaker). That was wrong:
+# a PortAudio index is just a position in the order ALSA enumerated the
+# cards at boot, and the two USB dongles here enumerate in either order.
+# On 2026-12-05 the Pi rebooted and they swapped:
+#
+#     index 0 = "USB Composite Device"  (Jieli)  -- SPEAKER, 0 capture ch
+#     index 1 = "USB PnP Audio Device"  (C-Media) -- MIC, 1 capture ch
+#
+# The hard-coded 0 then pointed the mic at a playback-only device. PortAudio
+# still opened it (the card exposes a capture PCM, it just has no capture
+# channel), the stream sat in RUNNING with an empty buffer, and the VAD
+# never fired -- so the agent logged no `user_started` at all and looked
+# deaf while the recogniser was perfectly healthy.
+#
+# So do not pin by index. Find the device by what it can DO: the mic is the
+# first input-capable device that is not the speaker, and the speaker is the
+# first output-capable device that is not the mic. Indices are only a last
+# resort. Both remain overridable with WANDOG_IN_DEVICE / WANDOG_OUT_DEVICE
+# (an empty string means "use the system default" instead of a pinned index).
+#
+# This module is imported by the dashboard and the tests as well, so keep the
+# resolution lazy and never raise: an unplugged dongle must degrade to None
+# (system default), not crash the import.
+def _device_index(env: str, default: int | None) -> int | None:
     raw = os.environ.get(env)
     if raw is None:
         return default
@@ -93,20 +112,101 @@ def _device_index(env: str, default: int) -> int | None:
     return int(raw) if raw else None
 
 
-INPUT_DEVICE_INDEX = _device_index("WANDOG_IN_DEVICE", 0)
-# ALSA card number for the capture device. PortAudio index 0 == ALSA card 2
-# on this Pi. Used only to READ and report the current gain at startup --
-# the agent never writes it. The gain is yours to set, because it depends on
-# the room and how close you sit:
+# Substrings that identify the two dongles by name, most specific first.
+_MIC_HINTS = ("usb pnp audio", "pnp audio")
+_SPEAKER_HINTS = ("usb composite", "jieli")
+
+
+def _find_device(hints: tuple[str, ...], *, want_input: bool) -> int | None:
+    """Return the PortAudio index of a device matching `hints`.
+
+    Only devices that actually support the direction we need are eligible,
+    which is the whole point: it is what keeps the mic off a playback-only
+    card. Returns None when PortAudio is unavailable or nothing matches, so
+    callers fall back to the system default.
+    """
+    try:
+        import pyaudio
+    except Exception:  # noqa: BLE001 -- no pyaudio is not a config error
+        return None
+    pa = None
+    try:
+        pa = pyaudio.PyAudio()
+        candidates = []
+        for i in range(pa.get_device_count()):
+            info = pa.get_device_info_by_index(i)
+            chans = int(
+                info.get("maxInputChannels" if want_input else "maxOutputChannels") or 0
+            )
+            if chans < 1:
+                continue
+            candidates.append((i, str(info.get("name", "")).lower()))
+        for hint in hints:
+            for i, name in candidates:
+                if hint in name:
+                    return i
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if pa is not None:
+            try:
+                pa.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _resolve_audio_devices() -> tuple[int | None, int | None]:
+    """(input index, output index) -- resolved by capability, not position."""
+    mic = _find_device(_MIC_HINTS, want_input=True)
+    speaker = _find_device(_SPEAKER_HINTS, want_input=False)
+    # Never hand the mic and the speaker the same device.
+    if speaker is not None and speaker == mic:
+        speaker = None
+    return mic, speaker
+
+
+_AUTO_MIC, _AUTO_SPEAKER = _resolve_audio_devices()
+
+INPUT_DEVICE_INDEX = _device_index("WANDOG_IN_DEVICE", _AUTO_MIC)
+# ALSA card number for the capture device. Used only to READ and report the
+# current gain at startup -- the agent never writes it. The gain is yours to
+# set, because it depends on the room and how close you sit:
 #
 #     amixer -c 2 sset Mic 70% cap
 #
 # (34% is too quiet -- Silero scores real speech at ~0.05 and the agent looks
 # deaf. 100% is too hot -- it clips on speech and picks up the keyboard and
 # the speaker's own output. Somewhere in the middle is the sweet spot.)
+#
+# Derived from the resolved mic rather than hard-coded, for the same reason as
+# the index above: after the 2026-12-05 reboot card 2 became the SPEAKER, so
+# a hard-coded "2" reported the speaker's playback volume as if it were mic
+# gain. Resolve it from the mic's PortAudio name, which carries "(hw:3,0)".
 # Set WANDOG_MIC_CARD="" to skip even the read.
-MIC_CARD = os.environ.get("WANDOG_MIC_CARD", "2")
-OUTPUT_DEVICE_INDEX = _device_index("WANDOG_OUT_DEVICE", 1)
+def _card_for_device(index: int | None) -> str | None:
+    """ALSA card number behind a PortAudio index, from its "(hw:N,0)" name."""
+    if index is None:
+        return None
+    try:
+        import re
+
+        import pyaudio
+
+        pa = pyaudio.PyAudio()
+        try:
+            name = str(pa.get_device_info_by_index(index).get("name", ""))
+        finally:
+            pa.terminate()
+        m = re.search(r"hw:(\d+)", name)
+        return m.group(1) if m else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_AUTO_MIC_CARD = _card_for_device(_AUTO_MIC)
+MIC_CARD = os.environ.get("WANDOG_MIC_CARD", _AUTO_MIC_CARD or "")
+OUTPUT_DEVICE_INDEX = _device_index("WANDOG_OUT_DEVICE", _AUTO_SPEAKER)
 
 # ---------------------------------------------------------------------------
 # ASR (local, no API key)
