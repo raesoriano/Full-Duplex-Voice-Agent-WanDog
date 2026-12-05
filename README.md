@@ -2,16 +2,73 @@
 
 WanDog is a local, full-duplex voice command agent designed to run on resource-constrained hardware (e.g., Raspberry Pi 5). It provides a low-latency "listen-think-speak" loop with native support for barge-in (interruptions) and extensible tool use via MCP.
 
-> **Status (2026-11-17):** working on the Pi. Streaming partials appear while you
-> speak, the turn closes ~0.9 s after you stop, and the reply is about the
-> question just asked. Commit `f4836c85`, verified from a fresh clone.
+> **Status (2026-12-05):** working on the Pi and on a laptop. Streaming partials
+> appear while you speak, the turn closes ~0.9 s after you stop, and the reply is
+> about the question just asked. Uploads survive a restart, are parsed into a
+> searchable corpus plus two SQLite databases, and the model is told what they
+> hold before it answers. Branch `ME4-zip-rebuild`.
+
+## 🙋 OnIt — the agent harness underneath
+
+WanDog is a voice front end. The agent — the thing that owns tools, a working
+directory, and a memory of what it has already done — is **OnIt**, by **Rowel
+Atienza** ([`sibyl-oracles/OnIt`](https://github.com/sibyl-oracles/OnIt),
+Apache-2.0).
+
+> *OnIt* — the AI is working on the given task and will deliver the results
+> shortly. OnIt is an agent harness: it hands a language model a set of tools —
+> shell, file editing, web search, weather, search over your own documents — a
+> working directory, and a memory of what it has already done, then runs the loop
+> until the task is finished. The same agent is reachable from a terminal, a
+> browser, or a native macOS app.
+
+WanDog does **not** reimplement any of that. It spawns OnIt's own stdio MCP
+servers as subprocesses and speaks the MCP protocol to them, so OnIt's AST
+command allowlist, approval gate, and `DATA_PATH` file jail all run inside the
+spawned process and apply to every call the voice agent makes:
+
+```
+WanDog LLM  --function call-->  ToolBridgeProcessor  --MCP-->  OnIt server (stdio)
+                                                                      |
+                                                              bash / read_file /
+                                                              local_search / run_sql
+                                                              (policy + jail here)
+```
+
+That choice is what makes the rest of this README possible. The index and the
+retrieval toolkit are OnIt's — `index_documents`, `local_search`, BM25 plus
+optional dense retrieval, modelled on
+[Mistral's Search Toolkit](https://mistral.ai/news/search-toolkit/). WanDog
+contributes three things: the *ingest* that feeds that index, four readers that
+ranked retrieval structurally cannot do (`run_sql` for an arithmetic answer,
+`find_symbol` for a definition, `read_document` for a whole file,
+`document_coverage` for "which documents mention this" — carried here as
+patches under `ci/`), and the voice loop around it.
+
+| what WanDog needs from OnIt | how it gets it |
+| --- | --- |
+| the MCP servers, spawnable | `ONIT_PYTHON`, then `python -m src.mcp.servers.run --stdio` with a `--profile` of `local` or `net` |
+| a **locator** on every `local_search` hit | `ci/onit-locators.patch` — not in any public commit |
+| the four readers above | `ci/onit-tables.patch` |
+| an empty corpus is an empty page, not an error | `ci/onit-empty-corpus.patch` |
+| API keys, in the keychain | `onit setup` writes service `onit`; `config.tool_secret_env()` reads it back and hands each key only to the subprocess that needs it |
+
+`ONIT_REPO` resolves to `$ONIT_REPO`, then a sibling `onit/` beside this repo,
+then `~/onit`. CI clones OnIt at a pinned commit and applies the three patches;
+see [ci/README.md](ci/README.md) for why they cannot be upstreamed yet.
 
 ## 🏗️ System Architecture
 
 WanDog is built on the **Pipecat** framework, utilizing a linear pipeline that transforms raw audio into spoken responses.
 
 ### The Voice Loop
-`Mic` $\rightarrow$ `VAD (Silero ONNX)` $\rightarrow$ `ASR (streaming zipformer + whisper final pass)` $\rightarrow$ `LLM (OnIt/vLLM)` $\rightarrow$ `TTS (Piper)` $\rightarrow$ `Speaker`
+`Mic` $\rightarrow$ `VAD (Silero ONNX)` $\rightarrow$ `ASR (streaming zipformer + whisper final pass)` $\rightarrow$ `LLM (+ OnIt tools)` $\rightarrow$ `TTS (Piper)` $\rightarrow$ `Speaker`
+
+The LLM is any OpenAI-compatible endpoint (`ONIT_LLM_BASE_URL`, `ONIT_LLM_MODEL`;
+defaults to Ollama cloud with `gemma4:31b-cloud`), so a DGX running vLLM, Ollama,
+or OpenRouter all work without a code change. OnIt is not the model — it is the
+harness that gives the model its tools, and it sits beside the LLM rather than
+in the audio path.
 
 - **VAD (Voice Activity Detection):** Uses `SileroVADAnalyzer` (ONNX runtime) to detect speech without requiring heavy PyTorch dependencies.
 - **ASR (Speech-to-Text):** Streams by default, so text appears while you are
@@ -22,6 +79,193 @@ WanDog is built on the **Pipecat** framework, utilizing a linear pipeline that t
   real-time on CPU. The 61 MB ONNX model and its `.onnx.json` config are
   fetched into `~/.piper` on first use.
 - **Barge-in:** Implemented via `LLMUserAggregator` and `VADUserTurnStartStrategy`. When the VAD detects the user speaking while the bot is talking, an `InterruptionFrame` is broadcast to immediately silence the TTS.
+
+## 📥 The document pipeline
+
+Four stages, in the order the code runs them. Every stage is a real function in
+this repo; nothing here is aspirational.
+
+```
+(1) ingest          (2) storage         (3) retrieve        (4) answer
+upload -> parse     .md + 2 x sqlite    OnIt local_search   brief, cite, verify
+ingest.py           ingest.py           toolkit.py (OnIt)   agent.py + verify.py
+```
+
+### 1. Ingest — a file becomes citable blocks
+
+An upload arrives through the dashboard, or through `--ingest-dir` before the
+pipeline starts listening. Both reach the same function, `ingest.ingest_dir()`,
+so there is one code path and one set of failure modes.
+
+| step | code | what it decides |
+| --- | --- | --- |
+| land | `dashboard.save_upload()` | writes into `work/uploads/`, never outside it |
+| queue | `IngestWorker` (`ingest_worker.py`) | one worker thread, bounded queue (`WANDOG_INGEST_QUEUE`, 4); a full queue refuses out loud |
+| acknowledge | `ACK_UPLOAD` | fixed text ("Got it. Reading that now."), spoken immediately — a model round trip would make the first thing you hear a two-second silence |
+| guard | `ingest_dir()` | free space before anything is written: 2 GB, or twice the file's size, whichever is larger |
+| unpack | `unpack_archive()` | `.zip/.tar/.gz/.bz2/.xz/.tgz/.7z/.rar`, recursively, to a temp dir that is deleted after |
+| sniff | `ingest.sniff()` | magic bytes, so `report.pdf` that is really a zip is caught |
+| extract | `_extract_pdf` / `_docx` / `_pptx` / `_xlsx` / `_xls` / `_csv` / `_text` / `_image` / `_audio` | one `Document` per file |
+
+A `Document` is the contract: `blocks` is a list of `(locator, text)` pairs.
+The locator is `page 12` for a PDF page, `slide 7` for a slide, `sheet
+Bisection` for a spreadsheet — it is what a spoken citation quotes, and it is
+what the index carries onto every chunk.
+
+Everything a parser *cannot* do is reported in `doc.refusals` as a sentence —
+a picture dropped for being under 2 KB, a cap that bit, a sheet whose formulas
+were never evaluated. Nothing is dropped silently, because "the file had no
+images" and "I skipped the images" must not look the same from the outside.
+
+Ingestion runs off the voice thread. The 12-document / 33-image sample zip takes
+~11 s without captions and ~278 s with them, because every caption is a vision
+call against the same endpoint the conversation is using. So captions are
+**opt-in** (`WANDOG_INGEST_CAPTION=1`, or `--caption-uploads`): the pictures are
+still extracted and saved, and a background pass fills the descriptions in
+behind the conversation.
+
+### 2. Storage — one folder, six artifacts
+
+Everything lands in the session's corpus, `wandog-sessions/<sid>/work/uploads/`,
+side by side with the upload it came from. There is no separate database
+directory and no sidecar manifest: the files *are* the manifest.
+
+| artifact | written by | what it is |
+| --- | --- | --- |
+| `<stem>--<id8>.md` | `write_text_corpus()` | one file per document, locators as `## page 12` headings, so a chunk inherits them |
+| `tables.sqlite3` | `write_table_corpus()` (`sheetgrid.py`) | `_catalog` + `_setup` + one real table per (sheet, column band); `relations.build()` adds four SQL views over them |
+| `graph.sqlite3` | `write_graph_corpus()` (`graphlite.py`) | `entities`, `mentions`, `edges` — what mentions what, and where |
+| `images/` | `see()` | every extracted picture, named for its document and locator, whether or not anything captioned it |
+| `.local_search/index.json` | OnIt's `LocalSearchIndex` | chunks and BM25 statistics; dotted so the ingest walk does not descend into the index it is writing |
+| `captions.json` | `captions.CaptionCache` | caption per picture hash, so a re-ingest does not re-describe |
+
+The markdown and both databases are written from **one parse**, in one call, so
+they cannot disagree about what a file contains. Each is **rebuilt, not
+merged**: an upload that replaces a workbook must not leave the old sheet's rows
+queryable under the new name. A corpus with no spreadsheet gets no
+`tables.sqlite3` at all, and an existing one is removed.
+
+Three ways to read the same corpus, because they answer different questions.
+
+```
+local_search        which PASSAGE is about this     (ranked, cited)
+run_sql             what the numbers ARE            (arithmetic)
+document_coverage   which DOCUMENTS mention this    (a set, across files)
+```
+
+Measured on this repo's own session (`2026-12-04T1138-36d2`, one 788 KB zip):
+
+| artifact | size | contents |
+| --- | --- | --- |
+| 6 `.md` files | 978 KB | 6 documents, 63 locators |
+| `tables.sqlite3` | 1.2 MB | 32 catalog entries, 3,640 rows, plus `relations.build()`'s four views |
+| `graph.sqlite3` | 37 MB | 1,422 entities, 2,863 mentions, 882,091 edges |
+| `.local_search/index.json` | 1.5 MB | 729 chunks at 1600/200, `embedding_model: null` |
+| `images/` | 22 files | one PNG per picture |
+
+### 3. Retrieval — OnIt's index, WanDog's query
+
+The bridge pins `ONIT_DOCUMENTS_PATH` to the session's `uploads/`, so OnIt's
+search server builds its shared index **inside the corpus it describes**
+(`uploads/.local_search/`), and `ONIT_DATA_PATH` pins the file jail to `work/`.
+Two things follow, and both are load-bearing: the jail is per session, so one
+session cannot read another's files, and the corpus the model searches is the
+corpus that session was given.
+
+`local_search` walks the corpus on every call — `index_directory()` re-parses
+only files whose mtime or size moved, and rewrites `index.json` only when one
+did. A corpus walked within `ONIT_SEARCH_REFRESH_INTERVAL` (30 s) is left alone;
+an explicit `path` re-indexes immediately. So a file dropped in after the agent
+started is visible on the next question, not on the next restart.
+
+Ranking is `bm25` (Okapi, pure Python) with optional `dense` over any
+OpenAI-compatible `/embeddings` endpoint, fused by reciprocal rank when both
+exist (`hybrid`, the default). With no embedding endpoint configured — the
+case here, `embedding_model` is `null` in the index — hybrid falls back to
+BM25 and says so.
+
+Three corrections stand between the question and the ranking. None of them
+touches what a document says — only how it is asked about and how much comes
+back:
+
+- **Query expansion** (WanDog, `mcp_bridge._expand_local_query`). The workbook
+  writes `tol`, `max_iter`, `x_0`; a person says "tolerance", "iteration cap",
+  "starting value". The document-side vocabulary is appended to the *query
+  only*, at most 6 terms. Measured: the correct chunk for one Bisection question
+  ranked 30th before and 1st after.
+- **Locator scoring** (OnIt, `LOCATION_WEIGHT = 0.5`). The locator is scored as
+  its own BM25 field, below the filename, so "which sheet has the tolerance"
+  can match a sheet name instead of only prose.
+- **Result shaping.** A page is capped at 2 chunks per file, `top_k` at 20, and
+  the whole page at `WANDOG_MCP_MODEL_RESULT_CHARS` (32,000) — except
+  `read_document` (48,000) and `run_sql` (120,000), which are legitimately
+  larger than a search page. The full result still goes to the dashboard and
+  the session folder; only the model's copy is cut.
+
+### 4. Answering — what the model is told, and what is checked
+
+A turn reaches the LLM through this chain. `build_pipeline` builds it, and
+`agent.pipeline_stage_names()` returns it so a test can assert the order
+without starting a microphone:
+
+```
+LocalAudioInputTransport -> AudioResampleProcessor -> MicControlWatcher
+  -> VADProcessor -> SherpaStreamingSTTService -> PartialTranscriptTap
+  -> DashboardControlWatcher -> LLMUserAggregator
+  -> CorpusBriefingTap -> IngestNoticeTap -> ClockedLLMService
+  -> PiperTTSService -> RecoveringAudioOutputTransport
+  -> LLMAssistantAggregator -> WanDogLogger
+```
+
+That order is asserted by `test_dashboard_controls.py`, because it is not
+cosmetic: `LLMAssistantAggregator` consumes `LLMTextFrame`, so placing it
+between the LLM and the TTS makes the agent silent; `DashboardControlWatcher`
+pushes frames downstream, so placing it after the aggregator that handles them
+makes Send a no-op.
+
+Two frame processors exist purely to put facts in the context that the model
+cannot otherwise know, and both are removed and re-added by identity each turn
+so nothing accumulates:
+
+- **`CorpusBriefingTap`** reads `corpus.manifest()` from disk every turn (~2 ms
+  for this corpus) and inserts a briefing at **index 0** — first, before any
+  history. It says how many documents are loaded, how many tables and rows, how
+  many entities, and that the databases are the source of truth for numbers. On
+  a continued session it also says plainly that earlier "I have no documents"
+  turns are out of date. `corpus.signature()` keeps it from being rebuilt when
+  nothing changed.
+- **`IngestNoticeTap`** says a file is *being read right now* — name, seconds
+  elapsed, stage — and for a few minutes after it finishes, that it is indexed
+  and searchable.
+
+Whether the session counts as having documents is `corpus.manifest()`, not
+`os.path.isdir(uploads/)`: the folder exists for every session and holds only
+`.local_search/` until something is ingested, and telling the model it has
+documents when it has none is an instruction to refuse every question.
+
+The mode (`docs` | `hybrid` | `open`, default `hybrid`) is enforced in two
+places, because a prompt is not enforcement. In `docs` mode the net server is
+never spawned, so `search` and `get_weather` do not exist in the process, and
+`fetch_content` / `github_repo` are filtered off the local server's list. The
+prompt block in `modes.py` then tells the model what to do with the constraint:
+cite the locator, refuse when the corpus is silent, never recite a fact from
+its own weights into a documents session.
+
+Last, `verify.py` checks the draft against the passages the turn actually
+retrieved (`bridge.passages`, a per-turn `PassageSet`):
+
+1. a deterministic **count check** first — if a typed tool returned `value`
+   this turn, the number in the answer must equal it. Free, and the one check a
+   passage cannot do, because a passage holds a table and the verifier does not
+   count it;
+2. skip when the draft asserts nothing checkable, or when every figure already
+   appears verbatim in a passage — a correct quote costs nothing to confirm;
+3. otherwise one verdict call under a wall-clock deadline;
+4. correct **by note**, never by rewrite.
+
+It fails open on every path: an unparseable verdict, a deadline trip, a failed
+call all return the draft unchanged. A correction is appended to the record and
+announced; it never blocks or re-generates the spoken answer.
 
 ## 🧠 Context & Prompt Engineering
 
@@ -37,7 +281,18 @@ WanDog's persona is defined in `config.py`. It is designed for **spoken** intera
 
 ### Context Management
 - **Input:** The agent consumes audio/text turns.
-- **State:** Managed by Pipecat's pipeline state.
+- **State:** One `LLMContext` shared by both aggregators. Two contexts is the bug
+  that made the agent answer the *previous* question: the user half pushes the
+  frame, the assistant half writes replies into its own copy, so every prompt
+  became a stack of unanswered user turns with no assistant turns and no tools.
+- **Persistence:** A continued session replays its last 20 turns
+  (`session.replay_messages()`), stopping at the most recent Clear. Tool calls
+  and results are deliberately not replayed — a replayed tool result is evidence
+  for a turn already answered, and the verifier would check the next question
+  against it.
+- **Per-turn facts:** `CorpusBriefingTap` and `IngestNoticeTap` insert and remove
+  their messages by identity each turn, so what the corpus holds and what is
+  being read right now are stated without accumulating.
 - **Tool Integration:** Tool results are fed back into the LLM context, which then generates a concise spoken summary for the user.
 
 ## 🛠️ MCP Services (Model Context Protocol)
@@ -46,12 +301,48 @@ WanDog extends its capabilities through a bridge to **OnIt's MCP servers**, allo
 
 | Server | Profile | Capabilities |
 |---|---|---|
-| `ToolsLocalMCPServer` | `local` | Bash shell execution, file system R/W, local document search |
-| `ToolsNetMCPServer` | `net` | Web search (Ollama/DuckDuckGo), weather updates |
+| `ToolsLocalMCPServer` | `local` | Bash shell execution, file system R/W, local document search, `run_sql`, `find_symbol`, `read_document`, `document_coverage` |
+| `ToolsNetMCPServer` | `net` | Web search (Ollama/DuckDuckGo/Tavily), weather updates |
+
+Twenty-three tools reach the model. Eighteen come from OnIt's own `@mcp.tool`
+inventory; five are WanDog's and live on the bridge. `test_tool_parity.py`
+compares the live bridge against a fixed list, so a tool that disappears fails
+the test instead of quietly shrinking what the agent can do.
+
+| what it is for | tools | from |
+| --- | --- | --- |
+| the corpus | `index_documents`, `local_search`, `search_document`, `read_document`, `read_file` | OnIt |
+| the databases | `run_sql`, `document_coverage`, `find_symbol` | OnIt (via `ci/onit-tables.patch`) |
+| a counted answer | `org_count`, `org_person`, `course_prereqs`, `branch_count` | WanDog (`relations.py`) |
+| one picture, on demand | `caption_image` | WanDog (`captions.py`) |
+| shell and files | `bash`, `serve`, `write_file`, `edit_file`, `grep`, `send_file` | OnIt |
+| the web | `search`, `fetch_content`, `get_weather` | OnIt |
+| repositories | `github_repo` | OnIt |
+
+The four typed tools are the answer to "never count by reading". Asked how many
+department chairs there are, a model reads a passage of 24 names and counts them
+by eye; `org_count` runs a query instead, and `verify.check_count` compares the
+number that was spoken against the one it returned. Measured on the org chart in
+the sample corpus, three counts are all defensible — 13 chairs, 22 positions
+drawn, 24 people named — so an unscoped question returns `needs_review`, the
+count **and** the breakdown, and the tool says which three answers it has instead
+of picking one. All four read the SQL views `relations.build()` creates over
+`tables.sqlite3`, and each reports `status` plus its own evidence rows, so a
+refusal ("no org chart in this corpus") is a sentence rather than a zero.
 
 **Security & Guardrails:**
-- **Jailroot:** File tools are restricted to a specific `MCP_DATA_PATH` (e.g., `/tmp/onit/data`).
-- **Human-in-the-Loop:** Critical commands trigger an approval request. The agent notifies the user it is "asking a person" and waits for a decision via the dashboard or API.
+- **Jailroot:** File tools are restricted to the session's `work/`
+  (`MCP_DATA_PATH`), and the search server refuses any `data_path` outside it, so
+  one session cannot read a sibling's folder. The corpus it searches is
+  `work/uploads/`, exported to it as `ONIT_DOCUMENTS_PATH` at spawn.
+- **Command allowlist:** `ONIT_COMMAND_ALLOWLIST=1` is pinned on for every spawned
+  server. WanDog never loosens it: an allowlisted command runs, anything else is
+  refused.
+- **Human-in-the-loop:** A command the allowlist will not decide alone returns a
+  `needs_approval` ticket — single use, bound to that exact command.
+  `mcp_bridge.Guard` hands it to a person and waits. The mic is muted for at most
+  `WANDOG_APPROVAL_MUTE_MAX` (20 s), so a pending approval cannot make the agent
+  deaf; the approval itself keeps its longer timeout.
 
 ### Tool secrets (API keys)
 
@@ -192,26 +483,59 @@ The service names this exact command in its error message if the directory is mi
      https://github.com/raesoriano/Full-Duplex-Voice-Agent-WanDog.git
    cd Full-Duplex-Voice-Agent-WanDog
    ```
-2. **Setup Keys:** Run `onit setup` to store API keys in the OS keychain.
-3. **Environment:**
+2. **Install OnIt** — WanDog has no tools of its own. Clone it, install it in
+   its own venv, and tell WanDog where it is:
+   ```bash
+   git clone https://github.com/sibyl-oracles/OnIt.git ~/onit
+   cd ~/onit && uv venv --python 3.12 && uv pip install -e '.' && cd -
+   export ONIT_REPO=~/onit          # default: $ONIT_REPO, then ../onit, then ~/onit
+   ```
+   Without it the agent still talks — `build_bridge()` logs one line and starts
+   with no tools, so a missing `ONIT_PYTHON` is a quiet degradation, not a crash.
+3. **Setup Keys:** Run `onit setup` to store API keys in the OS keychain.
+4. **Environment:**
    ```bash
    python -m venv .venv
    .venv/bin/pip install -r requirements.txt
    ```
-4. **ASR model** (321 MB, one time — see Streaming ASR above).
+5. **ASR model** (321 MB, one time — see Streaming ASR above).
    **TTS voice** (`en_US-ryan-medium`, 61 MB) needs no step: Piper downloads
    it into `~/.piper` the first time `agent.py` starts.
-5. **Run:**
+6. **Run:**
    ```bash
-   .venv/bin/python agent.py
+   .venv/bin/python agent.py                       # hybrid mode, continues last session
+   .venv/bin/python agent.py --mode docs          # documents only, no web tools
+   .venv/bin/python agent.py --ingest-dir ~/docs  # ingest before the mic opens
+   .venv/bin/python agent.py --restart-session    # fresh session folder
    ```
 
 ### Sessions: what survives a restart
 
 One run is one **session folder** under `wandog-sessions/`, beside the checkout.
-It holds the uploads, the parsed `.md` of each document, `tables.sqlite3`,
-`graph.sqlite3`, the extracted images and the search index — all in
-`work/uploads/`.
+Everything the pipeline produced sits in `work/uploads/`, beside the upload it
+came from — there is no separate database directory:
+
+```
+wandog-sessions/<sid>/
+  meta.json                     id, mode, model, upload log
+  events.jsonl                  the dashboard tails this
+  notes/session.md              the handover record
+  work/
+    uploads/                    <- the corpus; ONIT_DOCUMENTS_PATH points here
+      me4.zip                   the upload, untouched
+      *.md                      one parsed file per document, 63 locators
+      tables.sqlite3            32 catalog entries, 3,640 rows, 4 views
+      graph.sqlite3             1,422 entities, 2,863 mentions, 882k edges
+      images/                   22 PNGs, one per picture
+      captions.json             caption per picture hash
+      .local_search/index.json  729 chunks (OnIt's index)
+    created/  tool-results/     created per session; the voice loop leaves them empty
+    tmp/                        scratch for the bash tool (git credentials)
+```
+
+`work/` is the file jail: it is exported as `ONIT_DATA_PATH` to every spawned
+server, and OnIt's search server refuses a `data_path` that escapes it.
+`uploads/` inside it is the corpus, exported as `ONIT_DOCUMENTS_PATH`.
 
 Launching the agent again **continues** the last session: the files are still
 there, the model is told what the corpus holds, and the last 20 turns are
@@ -237,7 +561,14 @@ Run the suite with the venv interpreter; every file is standalone (`python test_
 | `test_pipeline_asr.py` | long questions (3.5 s, 5.6 s) still close their turn |
 | `test_vad_shared_state.py` | the VAD gate matches its config — one analyzer per consumer, not one shared (sharing halves every gate) |
 | `test_tool_result.py` | every tool handler settles its call via `result_callback`, including on error and timeout — the regression test for tools that run but are never spoken |
-| `test_tool_parity.py` | the bridge exposes OnIt's full toolset (14 tools), compared against a fixed list |
+| `test_tool_parity.py` | the bridge exposes OnIt's full toolset (18 tools plus WanDog's 5), compared against a fixed list |
+| `test_ingest.py` / `test_image_pdf_pptx.py` | every parser produces the blocks and pictures it claims, and a refusal is a sentence |
+| `test_retrieval.py` | `local_search` returns a **locator** on every chunk — the property the OnIt patch exists to add |
+| `test_phase123.py` / `test_phase4_graph.py` / `test_phase4_images.py` | `run_sql`, `find_symbol`, `read_document`, `document_coverage` answer from `tables.sqlite3` / `graph.sqlite3` |
+| `test_me4_relations.py` | the four typed count tools agree with the tables they read |
+| `test_verify.py` / `test_refusal_not_invention.py` | the count check and the refusal prompt: a wrong number is caught, an empty corpus refuses instead of reciting |
+| `test_mode_filter.py` | docs mode really withholds the web tools, and a switch back restores them |
+| `test_session_persistence.py` / `test_session_pipeline.py` / `test_session_ingest_e2e.py` | files, databases and the last 20 turns survive a restart; the briefing is message 0, ahead of any earlier denial |
 | `test_tool_secrets.py` | tool-key resolution: file overrides keychain, deleting the file falls back to the keychain, blanks are omitted, YAML retyping is coerced (offline) |
 | `test_tool_secrets_live.py` | the key actually reaches the MCP subprocess — calls `get_weather` end to end (network) |
 | `test_bargein.py` / `test_guard.py` / `test_eventbus.py` | barge-in wiring, tool guardrails, dashboard events |
@@ -496,7 +827,12 @@ The mic is blue while the agent is accepting audio and monochrome while muted.
 `chromium --screenshot` captures Streamlit's blank shell instead).
 
 ## 📚 References
+- **Agent harness:** [OnIt](https://github.com/sibyl-oracles/OnIt) by Rowel Atienza — the
+  MCP servers, the document index and the retrieval toolkit that WanDog drives
+- **Retrieval design:** [Mistral Search Toolkit](https://mistral.ai/news/search-toolkit/) —
+  the parse → chunk → BM25/dense/hybrid pipeline OnIt's `toolkit.py` follows
 - **Framework:** [Pipecat](https://github.com/pipecat-ai/pipecat)
 - **TTS:** [Piper](https://github.com/rhasspy/piper)
 - **VAD:** [Silero VAD](https://github.com/snakers4/silero-vad)
-- **Internal Docs:** `WanDog-Notes.md` (Detailed development log)
+- **Internal Docs:** `WanDog-Notes.md` (development log), `docs/SESSION-PERSISTENCE.md`,
+  `docs/ME4-ZIP-REBUILD-PLAN.md`, `ci/README.md` (why the OnIt patches exist)
