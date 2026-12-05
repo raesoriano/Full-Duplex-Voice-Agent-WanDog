@@ -248,12 +248,17 @@ Whether the session counts as having documents is `corpus.manifest()`, not
 documents when it has none is an instruction to refuse every question.
 
 The mode (`docs` | `hybrid` | `open`, default `hybrid`) is enforced in two
-places, because a prompt is not enforcement. In `docs` mode the net server is
-never spawned, so `search` and `get_weather` do not exist in the process, and
-`fetch_content` / `github_repo` are filtered off the local server's list. The
-prompt block in `modes.py` then tells the model what to do with the constraint:
-cite the locator, refuse when the corpus is silent, never recite a fact from
-its own weights into a documents session.
+places, because a prompt is not enforcement:
+
+1. **`modes.filter_tools()`** withholds `fetch_content` and `github_repo` from
+   the local server's list in `docs` mode — and the net server is never spawned
+   at all, so `search` and `get_weather` do not exist in the process. A switch
+   back to hybrid re-applies the full list, which is why `ModeState` keeps it.
+2. **`modes.prompt_block()`** tells the model what to do with the constraint:
+   cite the locator, refuse when the corpus is silent, never recite a fact from
+   its own weights into a documents session. With no corpus at all it returns
+   an empty block rather than a rule that could only produce refusals, and the
+   launch logs that as the mistake it is.
 
 Last, `verify.py` checks the draft against the passages the turn actually
 retrieved (`bridge.passages`, a per-turn `PassageSet`):
@@ -308,10 +313,22 @@ WanDog extends its capabilities through a bridge to **OnIt's MCP servers**, allo
 | `ToolsLocalMCPServer` | `local` | Bash shell execution, file system R/W, local document search, `run_sql`, `find_symbol`, `read_document`, `document_coverage` |
 | `ToolsNetMCPServer` | `net` | Web search (Ollama/DuckDuckGo/Tavily), weather updates |
 
-Twenty-three tools reach the model. Eighteen come from OnIt's own `@mcp.tool`
-inventory; five are WanDog's and live on the bridge. `test_tool_parity.py`
-compares the live bridge against a fixed list, so a tool that disappears fails
-the test instead of quietly shrinking what the agent can do.
+Twenty-three tools reach the model in `hybrid` or `open` mode. Eighteen come
+from OnIt's own `@mcp.tool` inventory and five are WanDog's, live on the bridge.
+`test_tool_parity.py` compares the live bridge against a fixed list, so a tool
+that disappears fails the test instead of quietly shrinking what the agent can
+do.
+
+`docs` mode withholds exactly four of the twenty-three, and each is withheld for
+a reason that is about this mode rather than about safety in general:
+
+| withheld | why in `docs` mode |
+| --- | --- |
+| `search`, `get_weather` | the `net` server is never spawned, so neither exists in the process |
+| `fetch_content` | a URL would let the model answer from a page the user never gave it |
+| `github_repo` | acts under a user token and can delete repositories |
+
+The remaining nineteen are what a documents session is for.
 
 | what it is for | tools | from |
 | --- | --- | --- |
@@ -832,12 +849,16 @@ The mic is blue while the agent is accepting audio and monochrome while muted.
 `chromium --screenshot` captures Streamlit's blank shell instead).
 
 ## 📚 References
-- **Agent harness:** [OnIt](https://github.com/sibyl-oracles/OnIt), by Rowel Atienza — the
-  MCP servers, the document index and the retrieval toolkit that WanDog drives
-- **Retrieval design:** [Mistral Search Toolkit](https://mistral.ai/news/search-toolkit/),
+
+**OnIt**, the agent harness this voice front end drives — by Rowel Atienza,
+Apache-2.0 — is the reference for the MCP servers, the document index and the
+retrieval toolkit described above:
+
+- **OnIt:** [github.com/sibyl-oracles/OnIt](https://github.com/sibyl-oracles/OnIt)
+- **Mistral Search Toolkit:** [mistral.ai/news/search-toolkit](https://mistral.ai/news/search-toolkit/) —
   the parse → chunk → BM25/dense/hybrid pipeline OnIt's `toolkit.py` follows
-- **Framework:** [Pipecat](https://github.com/pipecat-ai/pipecat)
-- **TTS:** [Piper](https://github.com/rhasspy/piper)
-- **VAD:** [Silero VAD](https://github.com/snakers4/silero-vad)
+- **Pipecat:** [github.com/pipecat-ai/pipecat](https://github.com/pipecat-ai/pipecat)
+- **Piper TTS:** [github.com/rhasspy/piper](https://github.com/rhasspy/piper)
+- **Silero VAD:** [github.com/snakers4/silero-vad](https://github.com/snakers4/silero-vad)
 - **Internal docs:** `WanDog-Notes.md` (development log), `docs/SESSION-PERSISTENCE.md`,
   `docs/ME4-ZIP-REBUILD-PLAN.md`, `ci/README.md` (why the OnIt patches exist)
