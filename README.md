@@ -316,7 +316,8 @@ the test instead of quietly shrinking what the agent can do.
 | what it is for | tools | from |
 | --- | --- | --- |
 | the corpus | `index_documents`, `local_search`, `search_document`, `read_document`, `read_file` | OnIt |
-| the databases | `run_sql`, `document_coverage`, `find_symbol` | OnIt (via `ci/onit-tables.patch`) |
+| the databases | `run_sql` over `tables.sqlite3`, `document_coverage` over `graph.sqlite3` | OnIt (patched) |
+| a definition in source | `find_symbol` | OnIt (patched) |
 | a counted answer | `org_count`, `org_person`, `course_prereqs`, `branch_count` | WanDog (`relations.py`) |
 | one picture, on demand | `caption_image` | WanDog (`captions.py`) |
 | shell and files | `bash`, `serve`, `write_file`, `edit_file`, `grep`, `send_file` | OnIt |
